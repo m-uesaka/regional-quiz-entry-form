@@ -3,10 +3,6 @@ import type {Cookies, HttpError, Redirect} from '@sveltejs/kit';
 import type {MypageEntry} from '@regional-quiz/shared';
 import {fakeCookies} from '../../test-support/fake-cookies';
 import {fakeFetch, type RecordedRequest} from '../../test-support/fake-fetch';
-import {
-  fakePlatform,
-  TOKYO_SAIKYOI_LIST_KEY,
-} from '../../test-support/fake-platform';
 import {actions, load} from './+page.server';
 
 const ENTRIES: MypageEntry[] = [
@@ -45,72 +41,64 @@ function fakeApi(options: {
 function buildEvent(
   fetchImpl: typeof fetch,
   deleted: string[] = [],
+  url = 'http://localhost/mypage',
 ): Parameters<typeof load>[0] {
   return {
     fetch: fetchImpl,
     cookies: fakeCookies(deleted),
-    url: new URL('http://localhost/mypage'),
+    url: new URL(url),
   } as Parameters<typeof load>[0];
 }
 
-const ENTRY_ID = ENTRIES[0].id;
+const CANCELLED: MypageEntry = {
+  ...ENTRIES[0],
+  id: '00000000-0000-0000-0000-000000000009',
+  status: 'cancelled',
+};
 
-/**
- * Builds the partial `RequestEvent` the `cancel` action needs, carrying the
- * given entry id as the submitted form body.
- */
-function buildCancelEvent(
-  fetchImpl: typeof fetch,
-  entryId: string = ENTRY_ID,
-  deleted: string[] = [],
-  options: {platform?: App.Platform; withTournament?: boolean} = {},
-): Parameters<typeof actions.cancel>[0] {
-  const body = new FormData();
-  body.set('entryId', entryId);
-  // The hidden fields `+page.svelte` puts next to the entry id.
-  if (options.withTournament ?? true) {
-    body.set('regionSlug', ENTRIES[0].tournament.regionSlug);
-    body.set('tournamentType', ENTRIES[0].tournament.type);
-  }
-  return {
-    fetch: fetchImpl,
-    platform: options.platform,
-    cookies: fakeCookies(deleted),
-    url: new URL('http://localhost/mypage'),
-    request: new Request('http://localhost/mypage?/cancel', {
-      method: 'POST',
-      body,
-    }),
-  } as Parameters<typeof actions.cancel>[0];
-}
-
-/**
- * Builds a fake `fetch` answering the DELETE of `ENTRY_ID` with the given
- * status.
- * @param requests Collects the requests sent.
- */
-function fakeDeleteFetch(
-  status: number,
-  requests?: RecordedRequest[],
-): typeof fetch {
-  return fakeFetch(
-    [
-      {
-        method: 'DELETE',
-        url: `/api/mypage/entries/${ENTRY_ID}`,
-        status,
-        body: status === 200 ? {ok: true} : {},
-      },
-    ],
-    requests,
-  );
+/** The URL the cancel page redirects to after cancelling `entryId`. */
+function cancelledUrl(entryId: string): string {
+  return `http://localhost/mypage?cancelled=${entryId}`;
 }
 
 describe('mypage +page.server load', () => {
   it("returns the logged-in participant's entries", async () => {
     const event = buildEvent(fakeApi({entries: ENTRIES}));
 
-    await expect(load(event)).resolves.toEqual({entries: ENTRIES});
+    await expect(load(event)).resolves.toEqual({
+      entries: ENTRIES,
+      cancelledEntry: null,
+    });
+  });
+
+  it('names the entry the cancel page just cancelled', async () => {
+    const event = buildEvent(
+      fakeApi({entries: [...ENTRIES, CANCELLED]}),
+      [],
+      cancelledUrl(CANCELLED.id),
+    );
+
+    await expect(load(event)).resolves.toMatchObject({
+      cancelledEntry: CANCELLED,
+    });
+  });
+
+  it.each([
+    {what: 'an entry that is not cancelled', entryId: ENTRIES[0].id},
+    {
+      what: "an id that names none of the participant's entries",
+      entryId: '00000000-0000-0000-0000-0000000000ff',
+    },
+    {what: 'a malformed id', entryId: 'not-a-uuid'},
+    {what: 'an empty id', entryId: ''},
+  ])('ignores ?cancelled= naming $what', async ({entryId}) => {
+    const event = buildEvent(
+      fakeApi({entries: [...ENTRIES, CANCELLED]}),
+      [],
+      cancelledUrl(entryId),
+    );
+
+    await expect(load(event)).resolves.toMatchObject({cancelledEntry: null});
   });
 
   it('redirects to the login page when not logged in', async () => {
@@ -132,103 +120,6 @@ describe('mypage +page.server load', () => {
     await expect(load(event)).rejects.toMatchObject({
       status: 502,
     } satisfies Partial<HttpError>);
-  });
-});
-
-describe('mypage +page.server cancel action', () => {
-  it('drops the cached public list of the cancelled entry (#125)', async () => {
-    const {platform, stored} = fakePlatform();
-    stored.set(TOKYO_SAIKYOI_LIST_KEY, Response.json([]));
-
-    await actions.cancel(
-      buildCancelEvent(fakeDeleteFetch(200), ENTRY_ID, [], {platform}),
-    );
-
-    expect(stored.has(TOKYO_SAIKYOI_LIST_KEY)).toBe(false);
-  });
-
-  it('keeps the cached list when the cancellation fails', async () => {
-    const {platform, stored} = fakePlatform();
-    stored.set(TOKYO_SAIKYOI_LIST_KEY, Response.json([]));
-
-    await actions.cancel(
-      buildCancelEvent(fakeDeleteFetch(500), ENTRY_ID, [], {platform}),
-    );
-
-    expect(stored.has(TOKYO_SAIKYOI_LIST_KEY)).toBe(true);
-  });
-
-  it('still cancels when the form does not name the tournament', async () => {
-    const {platform} = fakePlatform();
-
-    await expect(
-      actions.cancel(
-        buildCancelEvent(fakeDeleteFetch(200), ENTRY_ID, [], {
-          platform,
-          withTournament: false,
-        }),
-      ),
-    ).resolves.toBeUndefined();
-  });
-
-  it('still cancels when the cache cannot be reached', async () => {
-    const {platform} = fakePlatform({failDelete: true});
-
-    await expect(
-      actions.cancel(
-        buildCancelEvent(fakeDeleteFetch(200), ENTRY_ID, [], {platform}),
-      ),
-    ).resolves.toBeUndefined();
-  });
-
-  it('cancels the entry the form names', async () => {
-    const requests: RecordedRequest[] = [];
-
-    await expect(
-      actions.cancel(buildCancelEvent(fakeDeleteFetch(200, requests))),
-    ).resolves.toBeUndefined();
-    expect(requests).toEqual([
-      {
-        method: 'DELETE',
-        url: `/api/mypage/entries/${ENTRY_ID}`,
-        body: undefined,
-      },
-    ]);
-  });
-
-  it('fails with 400 without calling the API when the entry id is malformed', async () => {
-    const requests: RecordedRequest[] = [];
-
-    const result = await actions.cancel(
-      buildCancelEvent(fakeFetch([], requests), 'not-a-uuid'),
-    );
-
-    expect(result).toMatchObject({status: 400});
-    expect(requests).toEqual([]);
-  });
-
-  it('redirects to the login page when not logged in', async () => {
-    const deleted: string[] = [];
-
-    await expect(
-      actions.cancel(buildCancelEvent(fakeDeleteFetch(401), ENTRY_ID, deleted)),
-    ).rejects.toMatchObject({
-      status: 303,
-      location: '/mypage/login',
-    } satisfies Partial<Redirect>);
-    expect(deleted).toEqual(['participant_session']);
-  });
-
-  it('fails with 404 when the entry is gone', async () => {
-    const result = await actions.cancel(buildCancelEvent(fakeDeleteFetch(404)));
-
-    expect(result).toMatchObject({status: 404});
-  });
-
-  it('fails with 502 when the cancellation request fails', async () => {
-    const result = await actions.cancel(buildCancelEvent(fakeDeleteFetch(500)));
-
-    expect(result).toMatchObject({status: 502});
   });
 });
 

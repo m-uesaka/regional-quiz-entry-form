@@ -1,29 +1,45 @@
 <script lang="ts">
-  import {enhance} from '$app/forms';
   import {
     ENTRY_STATUS_LABELS,
     TOURNAMENT_TYPE_LABELS,
     isEditableEntryStatus,
     isEntryEditable,
+    isWithinEntryPeriod,
   } from '@regional-quiz/shared';
   import PageContainer from '$lib/components/layout/PageContainer.svelte';
   import PageHeader from '$lib/components/layout/PageHeader.svelte';
-  import Button, {buttonVariants} from '$lib/components/ui/atoms/Button.svelte';
+  import {buttonVariants} from '$lib/components/ui/atoms/Button.svelte';
   import Card from '$lib/components/ui/atoms/Card.svelte';
   import Chip from '$lib/components/ui/atoms/Chip.svelte';
-  import Message from '$lib/components/ui/items/Message.svelte';
+  import Link from '$lib/components/ui/atoms/Link.svelte';
+  import Separator from '$lib/components/ui/atoms/Separator.svelte';
+  import FlashMessage from '$lib/components/ui/items/FlashMessage.svelte';
   import {ENTRY_STATUS_CHIP_VARIANT} from '$lib/entry-status';
+  import {formatJstDateTime} from '$lib/jst-datetime';
+  import {tournamentEntryFormPath} from '$lib/portal';
   import type {PageProps} from './$types';
-  let {data, form}: PageProps = $props();
+
+  const {data}: PageProps = $props();
 </script>
 
 <PageContainer>
   <PageHeader title="マイページ" />
 
-  {#if form?.error}
-    <Message variant="danger">
-      <p role="alert" class="text-sm">{form.error}</p>
-    </Message>
+  {#if data.cancelledEntry}
+    {@const cancelled = data.cancelledEntry}
+    <FlashMessage kind="success">
+      {cancelled.tournament.name}({TOURNAMENT_TYPE_LABELS[
+        cancelled.tournament.type
+      ]})のエントリーをキャンセルしました。
+      {#if isWithinEntryPeriod(cancelled.tournament.entryOpensAt, cancelled.tournament.entryClosesAt)}
+        {formatJstDateTime(cancelled.tournament.entryClosesAt)}までは、<Link
+          href={tournamentEntryFormPath(
+            cancelled.tournament.regionSlug,
+            cancelled.tournament.type,
+          )}>エントリーフォーム</Link
+        >から改めて申し込むこともできます(定員に達している場合はキャンセル待ちになります)。
+      {/if}
+    </FlashMessage>
   {/if}
 
   {#each data.entries as entry (entry.id)}
@@ -62,42 +78,26 @@
           {:else}
             <p class="text-sm text-muted-foreground">編集期間は終了しました</p>
           {/if}
-          <!-- Unlike editing, cancelling stays available after the entry period
-               closes: a participant who can no longer take part should still be
-               able to free their seat for the waitlist. Only an already-cancelled
-               entry has nothing left to cancel. -->
-          {#if entry.status !== 'cancelled'}
-            <form
-              method="POST"
-              action="?/cancel"
-              use:enhance={({cancel}) => {
-                // Cancelling can't be undone from mypage — re-entering means
-                // filling the entry form in again — so it is confirmed first.
-                if (
-                  !window.confirm('エントリーをキャンセルします。よろしいですか?')
-                ) {
-                  cancel();
-                }
-              }}
-            >
-              <input type="hidden" name="entryId" value={entry.id} />
-              <!-- Names the public list whose cached copy the cancel drops. -->
-              <input
-                type="hidden"
-                name="regionSlug"
-                value={entry.tournament.regionSlug}
-              />
-              <input
-                type="hidden"
-                name="tournamentType"
-                value={entry.tournament.type}
-              />
-              <Button type="submit" variant="danger" tone="ghost" size="small">
-                エントリーをキャンセルする
-              </Button>
-            </form>
-          {/if}
         </div>
+        <!-- Unlike editing, cancelling stays available after the entry period
+             closes: a participant who can no longer take part should still be
+             able to free their seat for the waitlist. Only an already-cancelled
+             entry has nothing left to cancel.
+
+             It is a link to a page of its own rather than a button here: the
+             page spells out what cancelling costs and asks for the entry's
+             name before anything happens, which a dialog put up by script
+             could not do before hydration. It sits on its own row, below a
+             rule and away from 編集する, so a tap meant for one can't land on
+             the other. -->
+        {#if entry.status !== 'cancelled'}
+          <Separator />
+          <div class="text-sm">
+            <Link href={`/mypage/entries/${entry.id}/cancel`} variant="secondary"
+              >エントリーのキャンセル手続きへ</Link
+            >
+          </div>
+        {/if}
       </Card>
     </section>
   {/each}

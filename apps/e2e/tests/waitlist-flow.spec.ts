@@ -65,7 +65,7 @@ test('a cancellation promotes the waitlisted entry behind it', async ({
     await expect(mypageEntryStatus(waitlistedPage, 'waitlisted')).toBeVisible();
 
     await loginParticipantThroughForm(page, seated);
-    await cancelEntryThroughMypage(page);
+    await cancelEntryThroughMypage(page, seated);
     await expect(mypageEntryStatus(page, 'cancelled')).toBeVisible();
 
     // The promotion happens inside the cancelling request (see
