@@ -25,7 +25,13 @@ jobs:
         task: [typecheck, lint, test]
     steps:
       - uses: actions/checkout@v4
+      # The Bun version comes from `packageManager` in the root `package.json`,
+      # so CI, deploys and local devs run the same one. Without it setup-bun
+      # installs the latest release, and a new Bun can change behaviour
+      # under unchanged code (Bun 1.5 made `Response.text()` strip the BOM).
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
       - run: bun install
       - run: bun run ${{ matrix.task }}
 
@@ -51,6 +57,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
       - uses: supabase/setup-cli@v1
         with:
           # Keep in step with the `e2e` job below, which says why it is pinned.
@@ -83,6 +91,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
       - uses: supabase/setup-cli@v1
         with:
           # Pinned rather than `latest` so CI runs the same CLI the root

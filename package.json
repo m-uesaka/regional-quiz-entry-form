@@ -1,6 +1,7 @@
 {
   "name": "regional-quiz-entry-form",
   "private": true,
+  "packageManager": "bun@1.5.0",
   "workspaces": ["apps/*", "packages/*"],
   "scripts": {
     "dev:backend": "bun --filter ./apps/backend dev",

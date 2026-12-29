@@ -48,7 +48,13 @@ jobs:
     environment: ${{ inputs.environment }}
     steps:
       - uses: actions/checkout@v4
+      # The Bun version comes from `packageManager` in the root `package.json`,
+      # so CI, deploys and local devs run the same one. Without it setup-bun
+      # installs the latest release, and a new Bun can change behaviour
+      # under unchanged code (Bun 1.5 made `Response.text()` strip the BOM).
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
       - run: bun install
 
       # `ci.yml` runs these too, but nothing gates this workflow on that one,
