@@ -39,6 +39,7 @@ const ENTRY: MypageEntryDetail = {
     type: 'saikyoi',
     regionId: '00000000-0000-0000-0000-000000000003',
     regionSlug: 'tokyo',
+    entriesPaused: false,
     ...OPEN_PERIOD,
   },
   formFieldDefs: [
