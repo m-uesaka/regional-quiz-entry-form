@@ -28,6 +28,7 @@ const ENTRY: MypageEntryDetail = {
     type: 'saikyoi',
     regionId: '00000000-0000-0000-0000-000000000003',
     regionSlug: 'tokyo',
+    entriesPaused: false,
     entryOpensAt: '2020-01-01T00:00:00.000Z',
     entryClosesAt: '2099-01-01T00:00:00.000Z',
   },
@@ -204,6 +205,7 @@ describe('cancel +page.server action', () => {
           confirmNameError:
             '氏名が一致しません。表示されている氏名を入力してください',
           confirmName: typed,
+          expectedName: ENTRY.name,
         },
       });
       expect(requests.map(({method}) => method)).toEqual(['GET']);
@@ -226,7 +228,13 @@ describe('cancel +page.server action', () => {
       ),
     );
 
-    expect(result).toMatchObject({status: 400});
+    // And says which name it checked against: `load` doesn't re-run after
+    // an enhanced `fail`, so the page would otherwise keep asking for the
+    // old one.
+    expect(result).toMatchObject({
+      status: 400,
+      data: {confirmName: '山田太郎', expectedName: '鈴木一郎'},
+    });
   });
 
   it('drops the cached public list of the cancelled entry (#125)', async () => {

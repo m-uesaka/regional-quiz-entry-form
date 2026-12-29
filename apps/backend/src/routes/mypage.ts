@@ -23,7 +23,7 @@ import {validate} from '../middleware/validate';
 const LIST_COLUMNS = `
   id, tournament_id, status, waitlist_position,
   tournaments(name, type, region_id, entry_opens_at, entry_closes_at,
-  regions(slug, name))
+  entries_paused, regions(slug, name))
 `;
 
 const DETAIL_COLUMNS = `${LIST_COLUMNS},
@@ -38,7 +38,12 @@ interface MypageEntryRow extends Pick<
 > {
   tournaments: Pick<
     Tables<'tournaments'>,
-    'name' | 'type' | 'region_id' | 'entry_opens_at' | 'entry_closes_at'
+    | 'name'
+    | 'type'
+    | 'region_id'
+    | 'entry_opens_at'
+    | 'entry_closes_at'
+    | 'entries_paused'
   > & {regions: Pick<Tables<'regions'>, 'slug' | 'name'>};
 }
 
@@ -59,6 +64,7 @@ function rowToMypageEntry(row: MypageEntryRow): MypageEntry {
       regionSlug: row.tournaments.regions.slug,
       entryOpensAt: row.tournaments.entry_opens_at,
       entryClosesAt: row.tournaments.entry_closes_at,
+      entriesPaused: row.tournaments.entries_paused,
     },
   });
 }

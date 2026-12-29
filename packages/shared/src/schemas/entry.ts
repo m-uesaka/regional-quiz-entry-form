@@ -283,6 +283,10 @@ export const MypageEntrySchema = z.object({
     regionSlug: z.string(),
     entryOpensAt: z.string().datetime({offset: true}),
     entryClosesAt: z.string().datetime({offset: true}),
+    // Staff can pause taking entries within the period (0039). Mypage needs
+    // it to say honestly whether a cancelled entry can be made again: the
+    // period alone would promise a re-entry the paused form then refuses.
+    entriesPaused: z.boolean(),
   }),
 });
 export type MypageEntry = z.infer<typeof MypageEntrySchema>;

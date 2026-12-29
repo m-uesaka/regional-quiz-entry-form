@@ -24,6 +24,7 @@ const ENTRIES: MypageEntry[] = [
       type: 'saikyoi',
       regionId: '00000000-0000-0000-0000-000000000003',
       regionSlug: 'tokyo',
+      entriesPaused: false,
       ...OPEN_PERIOD,
     },
   },
@@ -37,6 +38,7 @@ const ENTRIES: MypageEntry[] = [
       type: 'shinjinou',
       regionId: '00000000-0000-0000-0000-000000000003',
       regionSlug: 'tokyo',
+      entriesPaused: false,
       ...OPEN_PERIOD,
     },
   },
@@ -203,6 +205,23 @@ describe('mypage +page.svelte', () => {
     expect(
       within(status).getByRole('link', {name: 'エントリーフォーム'}),
     ).toHaveAttribute('href', '/tokyo/saikyoi/entry');
+  });
+
+  it('offers no re-entry link while the tournament has paused taking entries', () => {
+    const cancelled: MypageEntry = {
+      ...ENTRIES[0],
+      status: 'cancelled',
+      tournament: {...ENTRIES[0].tournament, entriesPaused: true},
+    };
+    renderPage([cancelled], cancelled);
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('のエントリーをキャンセルしました。');
+    expect(status).toHaveTextContent(
+      'この大会のエントリー受付は現在一時停止中のため、再エントリーできるのは受付が再開されてからです。',
+    );
+    expect(status).not.toHaveTextContent('申し込むこともできます');
+    expect(within(status).queryByRole('link')).not.toBeInTheDocument();
   });
 
   it('offers no re-entry once the entry period has closed', () => {

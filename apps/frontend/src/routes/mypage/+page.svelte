@@ -3,8 +3,8 @@
     ENTRY_STATUS_LABELS,
     TOURNAMENT_TYPE_LABELS,
     isEditableEntryStatus,
+    entryAvailability,
     isEntryEditable,
-    isWithinEntryPeriod,
   } from '@regional-quiz/shared';
   import PageContainer from '$lib/components/layout/PageContainer.svelte';
   import PageHeader from '$lib/components/layout/PageHeader.svelte';
@@ -27,17 +27,23 @@
 
   {#if data.cancelledEntry}
     {@const cancelled = data.cancelledEntry}
+    <!-- Re-entry is only offered while the form would take it: a paused
+         tournament (0039) refuses entries within its period, so it gets no
+         link, only when re-entry becomes possible again. -->
+    {@const availability = entryAvailability(cancelled.tournament)}
     <FlashMessage kind="success">
       {cancelled.tournament.name}({TOURNAMENT_TYPE_LABELS[
         cancelled.tournament.type
       ]})のエントリーをキャンセルしました。
-      {#if isWithinEntryPeriod(cancelled.tournament.entryOpensAt, cancelled.tournament.entryClosesAt)}
+      {#if availability === 'open'}
         {formatJstDateTime(cancelled.tournament.entryClosesAt)}までは、<Link
           href={tournamentEntryFormPath(
             cancelled.tournament.regionSlug,
             cancelled.tournament.type,
           )}>エントリーフォーム</Link
         >から改めて申し込むこともできます(定員に達している場合はキャンセル待ちになります)。
+      {:else if availability === 'paused'}
+        この大会のエントリー受付は現在一時停止中のため、再エントリーできるのは受付が再開されてからです。
       {/if}
     </FlashMessage>
   {/if}

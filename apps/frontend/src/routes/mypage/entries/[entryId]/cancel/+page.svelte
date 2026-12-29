@@ -2,7 +2,7 @@
   import {
     ENTRY_STATUS_LABELS,
     TOURNAMENT_TYPE_LABELS,
-    isWithinEntryPeriod,
+    entryAvailability,
   } from '@regional-quiz/shared';
   import EntryCancelForm from '$lib/components/EntryCancelForm.svelte';
   import FlashMessage from '$lib/components/ui/items/FlashMessage.svelte';
@@ -22,12 +22,14 @@
   const tournamentLabel = $derived(
     `${entry.tournament.name}(${TOURNAMENT_TYPE_LABELS[entry.tournament.type]})`,
   );
-  const reentryPossible = $derived(
-    isWithinEntryPeriod(
-      entry.tournament.entryOpensAt,
-      entry.tournament.entryClosesAt,
-    ),
-  );
+  // Whether the entry form would take this participant back right now. The
+  // pause counts as well as the period (0039): promising a re-entry the
+  // paused form then refuses would make cancelling look cheaper than it is.
+  const availability = $derived(entryAvailability(entry.tournament));
+  // The name the action last checked against, when it refused one: `load`
+  // doesn't re-run after an enhanced `fail`, so `data` can still hold a name
+  // the participant has since changed, which no input would ever match.
+  const expectedName = $derived(form?.expectedName ?? entry.name);
 </script>
 
 <PageContainer>
@@ -73,7 +75,7 @@
                   : `(${entry.waitlistPosition}番目)`}は失われます。
               </li>
             {/if}
-            {#if reentryPossible}
+            {#if availability === 'open'}
               <li>
                 もう一度参加するには、エントリーフォームから改めて申し込む必要があります。定員に達している場合は、キャンセル待ちになります。
               </li>
@@ -81,6 +83,10 @@
                 再エントリーできるのは、エントリー期間の終了({formatJstDateTime(
                   entry.tournament.entryClosesAt,
                 )})までです。
+              </li>
+            {:else if availability === 'paused'}
+              <li>
+                現在、この大会のエントリー受付は一時停止中です。キャンセルすると、受付が再開されるまで再エントリーできません。
               </li>
             {:else}
               <li>
@@ -96,7 +102,7 @@
            component (see #94). -->
       {#key entry.id}
         <EntryCancelForm
-          name={entry.name}
+          name={expectedName}
           confirmName={form?.confirmName}
           confirmNameError={form?.confirmNameError}
         />

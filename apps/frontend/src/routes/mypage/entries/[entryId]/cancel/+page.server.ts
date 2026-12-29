@@ -91,6 +91,10 @@ export const actions = {
       return fail(400, {
         confirmNameError: CONFIRM_NAME_MISMATCH_MESSAGE,
         confirmName,
+        // The name this check used. An enhanced `fail` doesn't re-run
+        // `load`, so if the entry was renamed since the page loaded, the
+        // page would otherwise keep asking for a name nothing can match.
+        expectedName: entry.name,
       });
     }
 
