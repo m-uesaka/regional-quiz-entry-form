@@ -5,8 +5,8 @@ import {
 } from '@regional-quiz/shared';
 import type {StaffEnv} from '../types/env';
 import {requireGeneralStaff} from '../middleware/staff-auth';
-import {createDbClient, type Database} from '../lib/db';
-import {internalError} from '../lib/errors';
+import {type Database} from '../lib/db';
+import {unwrap} from '../lib/errors';
 import {tournamentDisplayName} from '../lib/tournaments';
 
 /** Shape of a `tournament_entry_summary()` row (snake_case). */
@@ -43,20 +43,17 @@ export const staffDashboardRoute = new Hono<StaffEnv>().get(
   '/dashboard',
   requireGeneralStaff(),
   async c => {
-    const db = createDbClient(c.env);
+    const db = c.get('db');
     // Aggregating in the DB keeps this to one round trip: counting in the
     // Worker would mean either one `entries` query per tournament or
     // pulling every entry row across every region just to bucket it by
     // status. One row comes back per tournament (regions x tournament
     // types), which stays well under Supabase's `max_rows` cap, so unlike
     // the entry CSV export this needs no paging.
-    const {data, error} = await db.rpc('tournament_entry_summary');
-    if (error) {
-      return c.json(
-        internalError('failed to aggregate the dashboard summary', error),
-        500,
-      );
-    }
+    const data = unwrap(
+      await db.rpc('tournament_entry_summary'),
+      'failed to aggregate the dashboard summary',
+    );
     const rows: TournamentEntrySummaryRow[] = data ?? [];
     return c.json(rows.map(rowToSummary));
   },

@@ -5,8 +5,8 @@ import {
 } from '@regional-quiz/shared';
 import type {StaffEnv} from '../types/env';
 import {requireGeneralStaff} from '../middleware/staff-auth';
-import {createDbClient, type Tables} from '../lib/db';
-import {internalError} from '../lib/errors';
+import {type Tables} from '../lib/db';
+import {UnexpectedFailure, unwrap} from '../lib/errors';
 import {isPasswordHashUsable, UNUSABLE_PASSWORD_HASH} from '../lib/password';
 import {
   badRequest,
@@ -80,17 +80,14 @@ function rowToStaffAccount(row: StaffAccountRow): StaffAccount {
 // a wildcard here would lock regional staff out of their own entry lists.
 export const staffAccountsRoute = new Hono<StaffEnv>()
   .get('/accounts', requireGeneralStaff(), async c => {
-    const db = createDbClient(c.env);
-    const {data, error} = await db
-      .from('staff_accounts')
-      .select(STAFF_ACCOUNT_COLUMNS)
-      .order('created_at', {ascending: true});
-    if (error) {
-      return c.json(
-        internalError('failed to read the staff accounts', error),
-        500,
-      );
-    }
+    const db = c.get('db');
+    const data = unwrap(
+      await db
+        .from('staff_accounts')
+        .select(STAFF_ACCOUNT_COLUMNS)
+        .order('created_at', {ascending: true}),
+      'failed to read the staff accounts',
+    );
     return c.json(data.map(rowToStaffAccount));
   })
   .post(
@@ -99,7 +96,7 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
     validate('json', StaffAccountCreateInputSchema),
     async c => {
       const input = c.req.valid('json');
-      const db = createDbClient(c.env);
+      const db = c.get('db');
       // The initial password is never chosen here and never travels back in
       // the response: the row is created with a hash nothing can match, and
       // the account's own owner sets a real one from the mailed link. That
@@ -144,6 +141,7 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
       const account = rowToStaffAccount(data);
       const mailResult = await sendStaffPasswordLink(
         c.env,
+        c.get('db'),
         account.id,
         account.email,
       );
@@ -172,27 +170,25 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('param', IdParamSchema),
     async c => {
-      const db = createDbClient(c.env);
+      const db = c.get('db');
       // The address is read from the row rather than taken from the request:
       // a reset link must only ever go to the account's own mailbox, so there
       // is nothing for the caller to supply.
-      const {data: account, error} = await db
-        .from('staff_accounts')
-        .select('id, email')
-        .eq('id', c.req.valid('param').id)
-        .maybeSingle();
-      if (error) {
-        return c.json(
-          internalError('failed to read the staff account to reset', error),
-          500,
-        );
-      }
+      const account = unwrap(
+        await db
+          .from('staff_accounts')
+          .select('id, email')
+          .eq('id', c.req.valid('param').id)
+          .maybeSingle(),
+        'failed to read the staff account to reset',
+      );
       if (!account) {
         return c.json({error: 'staff account not found'}, 404);
       }
 
       const mailResult = await sendStaffPasswordLink(
         c.env,
+        c.get('db'),
         account.id,
         account.email,
       );
@@ -207,12 +203,9 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
         if (mailResult.disabled) {
           return c.json({error: 'staff account disabled'}, 409);
         }
-        return c.json(
-          internalError(
-            'failed to send the staff password reset mail',
-            mailResult.error,
-          ),
-          500,
+        throw new UnexpectedFailure(
+          'failed to send the staff password reset mail',
+          mailResult.error,
         );
       }
       return c.json({ok: true});
@@ -237,24 +230,21 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('param', IdParamSchema),
     async c => {
-      const db = createDbClient(c.env);
+      const db = c.get('db');
       // The new value comes from the Worker's clock rather than Postgres'
       // `now()`, which an update through PostgREST can't name. That is safe
       // because nothing compares it with a clock: a session is current only
       // if its claim *equals* the column, so all that matters is that the
       // value changes, and a fresh millisecond timestamp does.
-      const {data: account, error} = await db
-        .from('staff_accounts')
-        .update({sessions_valid_from: new Date().toISOString()})
-        .eq('id', c.req.valid('param').id)
-        .select('id')
-        .maybeSingle();
-      if (error) {
-        return c.json(
-          internalError('failed to revoke the staff sessions', error),
-          500,
-        );
-      }
+      const account = unwrap(
+        await db
+          .from('staff_accounts')
+          .update({sessions_valid_from: new Date().toISOString()})
+          .eq('id', c.req.valid('param').id)
+          .select('id')
+          .maybeSingle(),
+        'failed to revoke the staff sessions',
+      );
       if (!account) {
         return c.json({error: 'staff account not found'}, 404);
       }
@@ -288,7 +278,7 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
       if (id === c.get('staff').sub.toLowerCase()) {
         return c.json({error: 'cannot disable your own account'}, 409);
       }
-      const {error} = await createDbClient(c.env).rpc('disable_staff_account', {
+      const {error} = await c.get('db').rpc('disable_staff_account', {
         p_staff_account_id: id,
       });
       if (error) {
@@ -325,7 +315,7 @@ export const staffAccountsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('param', IdParamSchema),
     async c => {
-      const {error} = await createDbClient(c.env).rpc('enable_staff_account', {
+      const {error} = await c.get('db').rpc('enable_staff_account', {
         p_staff_account_id: c.req.valid('param').id,
       });
       if (error) {

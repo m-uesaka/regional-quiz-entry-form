@@ -8,9 +8,9 @@ import {
 } from '@regional-quiz/shared';
 import type {ParticipantEnv} from '../types/env';
 import {requireParticipant} from '../middleware/participant-auth';
-import {createDbClient, type Tables} from '../lib/db';
+import {type Tables} from '../lib/db';
 import {cancelOwnEntry, updateOwnEntry} from '../lib/own-entries';
-import {internalError, respondFailure} from '../lib/errors';
+import {respondFailure, unwrap} from '../lib/errors';
 import {tournamentDisplayName} from '../lib/tournaments';
 import {fetchFormFieldDefs} from '../lib/form-field-defs';
 import {
@@ -23,7 +23,7 @@ import {validate} from '../middleware/validate';
 const LIST_COLUMNS = `
   id, tournament_id, status, waitlist_position,
   tournaments(name, type, region_id, entry_opens_at, entry_closes_at,
-  regions(slug, name))
+  entries_paused, regions(slug, name))
 `;
 
 const DETAIL_COLUMNS = `${LIST_COLUMNS},
@@ -38,7 +38,12 @@ interface MypageEntryRow extends Pick<
 > {
   tournaments: Pick<
     Tables<'tournaments'>,
-    'name' | 'type' | 'region_id' | 'entry_opens_at' | 'entry_closes_at'
+    | 'name'
+    | 'type'
+    | 'region_id'
+    | 'entry_opens_at'
+    | 'entry_closes_at'
+    | 'entries_paused'
   > & {regions: Pick<Tables<'regions'>, 'slug' | 'name'>};
 }
 
@@ -59,6 +64,7 @@ function rowToMypageEntry(row: MypageEntryRow): MypageEntry {
       regionSlug: row.tournaments.regions.slug,
       entryOpensAt: row.tournaments.entry_opens_at,
       entryClosesAt: row.tournaments.entry_closes_at,
+      entriesPaused: row.tournaments.entries_paused,
     },
   });
 }
@@ -66,48 +72,36 @@ function rowToMypageEntry(row: MypageEntryRow): MypageEntry {
 export const mypageRoute = new Hono<ParticipantEnv>()
   .use('*', requireParticipant())
   .get('/entries', async c => {
-    const db = createDbClient(c.env);
-    const {data, error} = await db
-      .from('entries')
-      .select(LIST_COLUMNS)
-      .eq('participant_id', c.get('participantId'));
-    if (error) {
-      return c.json(
-        internalError('failed to read the own entries', error),
-        500,
-      );
-    }
-    return c.json((data ?? []).map(rowToMypageEntry));
+    const db = c.get('db');
+    const data = unwrap(
+      await db
+        .from('entries')
+        .select(LIST_COLUMNS)
+        .eq('participant_id', c.get('participantId')),
+      'failed to read the own entries',
+    );
+    return c.json(data.map(rowToMypageEntry));
   })
   .get('/entries/:entryId', validate('param', EntryIdParamSchema), async c => {
-    const db = createDbClient(c.env);
+    const db = c.get('db');
     // Scoped to the session's participant so another participant's entry
     // is indistinguishable from a nonexistent one.
-    const {data, error} = await db
-      .from('entries')
-      .select(DETAIL_COLUMNS)
-      .eq('id', c.req.valid('param').entryId)
-      .eq('participant_id', c.get('participantId'))
-      .maybeSingle();
-    if (error) {
-      return c.json(internalError('failed to read the own entry', error), 500);
-    }
+    const data = unwrap(
+      await db
+        .from('entries')
+        .select(DETAIL_COLUMNS)
+        .eq('id', c.req.valid('param').entryId)
+        .eq('participant_id', c.get('participantId'))
+        .maybeSingle(),
+      'failed to read the own entry',
+    );
     if (!data) {
       return c.json({error: COMMON_ERROR_CODES.ENTRY_NOT_FOUND}, 404);
     }
 
     // The tournament's custom form fields, so the edit screen can
     // re-render the same form the entry was submitted through.
-    const {fieldDefs, error: formFieldDefsError} = await fetchFormFieldDefs(
-      db,
-      data.tournament_id,
-    );
-    if (formFieldDefsError) {
-      return c.json(
-        internalError('failed to read the form field defs', formFieldDefsError),
-        500,
-      );
-    }
+    const fieldDefs = await fetchFormFieldDefs(db, data.tournament_id);
 
     return c.json(
       MypageEntryDetailSchema.parse({
@@ -128,13 +122,13 @@ export const mypageRoute = new Hono<ParticipantEnv>()
     validate('json', EntryEditInputSchema),
     async c => {
       const result = await updateOwnEntry(
-        c.env,
+        c.get('db'),
         c.get('participantId'),
         c.req.valid('param').entryId,
         c.req.valid('json'),
       );
       if (!result.ok) {
-        return respondFailure(c, result, 'failed to update the own entry');
+        return respondFailure(c, result);
       }
       return c.json({ok: true});
     },
@@ -145,11 +139,12 @@ export const mypageRoute = new Hono<ParticipantEnv>()
     async c => {
       const result = await cancelOwnEntry(
         c.env,
+        c.get('db'),
         c.get('participantId'),
         c.req.valid('param').entryId,
       );
       if (!result.ok) {
-        return respondFailure(c, result, 'failed to cancel the own entry');
+        return respondFailure(c, result);
       }
       return c.json({ok: true});
     },

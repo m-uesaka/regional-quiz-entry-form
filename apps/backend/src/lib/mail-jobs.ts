@@ -1,32 +1,12 @@
 import type {StaffMailJob} from '@regional-quiz/shared';
-import type {Bindings} from '../types/env';
-import {createDbClient, type Tables} from './db';
-import type {InternalResult} from './errors';
+import {type DbClient} from './db';
+import {unwrap} from './errors';
 
 /** The content half of a job, which is all the queue consumer reads. */
 export interface MailJobContent {
   id: string;
   subject: string;
   bodyHtml: string;
-}
-
-/** Shape of a `mail_jobs` row (snake_case), minus the body. */
-type MailJobRow = Pick<
-  Tables<'mail_jobs'>,
-  'id' | 'subject' | 'total' | 'sent' | 'failed' | 'created_at' | 'updated_at'
->;
-
-/** Turns a row into what the staff status endpoint answers with. */
-function rowToStaffMailJob(row: MailJobRow): StaffMailJob {
-  return {
-    jobId: row.id,
-    subject: row.subject,
-    total: row.total,
-    sent: row.sent,
-    failed: row.failed,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
 }
 
 /**
@@ -40,33 +20,32 @@ function rowToStaffMailJob(row: MailJobRow): StaffMailJob {
  * messages were never enqueued reads as "nothing sent", which is the
  * truth; the other order would have a consumer meet a job id with no row
  * behind it.
- * @param env The Worker bindings.
+ * @param db The database client.
  * @param job The tournament, content, and recipient count of the send.
  */
 export async function createMailJob(
-  env: Bindings,
+  db: DbClient,
   job: {
     tournamentId: string;
     subject: string;
     bodyHtml: string;
     total: number;
   },
-): Promise<InternalResult<string>> {
-  const db = createDbClient(env);
-  const {data, error} = await db
-    .from('mail_jobs')
-    .insert({
-      tournament_id: job.tournamentId,
-      subject: job.subject,
-      body_html: job.bodyHtml,
-      total: job.total,
-    })
-    .select('id')
-    .single();
-  if (error) {
-    return {ok: false, status: 500, error: error.message};
-  }
-  return {ok: true, value: data.id};
+): Promise<string> {
+  const {id} = unwrap(
+    await db
+      .from('mail_jobs')
+      .insert({
+        tournament_id: job.tournamentId,
+        subject: job.subject,
+        body_html: job.bodyHtml,
+        total: job.total,
+      })
+      .select('id')
+      .single(),
+    'failed to record the mail job',
+  );
+  return id;
 }
 
 /**
@@ -75,29 +54,22 @@ export async function createMailJob(
  * Only the content is selected: the counters move while the consumer
  * works, and reading them here would invite deciding something from a
  * value that is stale by the time it is used.
- * @param env The Worker bindings.
+ * @param db The database client.
  * @param jobId The job the queue message names.
  */
 export async function fetchMailJobContent(
-  env: Bindings,
+  db: DbClient,
   jobId: string,
-): Promise<InternalResult<MailJobContent | null>> {
-  const db = createDbClient(env);
-  const {data, error} = await db
-    .from('mail_jobs')
-    .select('id, subject, body_html')
-    .eq('id', jobId)
-    .maybeSingle();
-  if (error) {
-    return {ok: false, status: 500, error: error.message};
-  }
-  if (!data) {
-    return {ok: true, value: null};
-  }
-  return {
-    ok: true,
-    value: {id: data.id, subject: data.subject, bodyHtml: data.body_html},
-  };
+): Promise<MailJobContent | null> {
+  const data = unwrap(
+    await db
+      .from('mail_jobs')
+      .select('id, subject, bodyHtml:body_html')
+      .eq('id', jobId)
+      .maybeSingle(),
+    'failed to read the mail job',
+  );
+  return data;
 }
 
 /**
@@ -111,26 +83,26 @@ export async function fetchMailJobContent(
  * this is what the staff endpoint scopes on, so a job id belonging to
  * another region's tournament has to come back as "not found" rather than
  * as a row the caller then has to remember to compare.
- * @param env The Worker bindings.
+ * @param db The database client.
  * @param tournamentId The tournament the caller is authorized for.
  * @param jobId The job to read.
  */
 export async function fetchMailJob(
-  env: Bindings,
+  db: DbClient,
   tournamentId: string,
   jobId: string,
-): Promise<InternalResult<StaffMailJob | null>> {
-  const db = createDbClient(env);
-  const {data, error} = await db
-    .from('mail_jobs')
-    .select('id, subject, total, sent, failed, created_at, updated_at')
-    .eq('id', jobId)
-    .eq('tournament_id', tournamentId)
-    .maybeSingle();
-  if (error) {
-    return {ok: false, status: 500, error: error.message};
-  }
-  return {ok: true, value: data ? rowToStaffMailJob(data) : null};
+): Promise<StaffMailJob | null> {
+  return unwrap(
+    await db
+      .from('mail_jobs')
+      .select(
+        'jobId:id, subject, total, sent, failed, createdAt:created_at, updatedAt:updated_at',
+      )
+      .eq('id', jobId)
+      .eq('tournament_id', tournamentId)
+      .maybeSingle(),
+    'failed to read the mail job',
+  );
 }
 
 /**
@@ -141,25 +113,23 @@ export async function fetchMailJob(
  * and two batches that both read the same `sent` would both write the same
  * value, losing one batch's worth of deliveries. The function increments
  * inside the database instead.
- * @param env The Worker bindings.
+ * @param db The database client.
  * @param jobId The job the batch belonged to.
  * @param progress How many of the batch's messages were delivered and how
  *     many were given up on. Messages sent back for another delivery
  *     belong to neither, and are counted when they finally settle.
  */
 export async function recordMailJobProgress(
-  env: Bindings,
+  db: DbClient,
   jobId: string,
   progress: {sent: number; failed: number},
-): Promise<InternalResult<void>> {
-  const db = createDbClient(env);
-  const {error} = await db.rpc('record_mail_job_progress', {
-    p_job_id: jobId,
-    p_sent: progress.sent,
-    p_failed: progress.failed,
-  });
-  if (error) {
-    return {ok: false, status: 500, error: error.message};
-  }
-  return {ok: true, value: undefined};
+): Promise<void> {
+  unwrap(
+    await db.rpc('record_mail_job_progress', {
+      p_job_id: jobId,
+      p_sent: progress.sent,
+      p_failed: progress.failed,
+    }),
+    'failed to record the mail job progress',
+  );
 }

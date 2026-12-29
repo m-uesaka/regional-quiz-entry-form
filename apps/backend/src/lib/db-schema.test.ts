@@ -2,6 +2,7 @@ import {afterAll, beforeAll, beforeEach, describe, expect, it} from 'bun:test';
 import {SQL, type ReservedSQL} from 'bun';
 import {readFileSync} from 'node:fs';
 import {
+  DIRECT_REENTRY_SQLSTATE,
   DUAL_ENTRY_SHARED_QUESTION_SET_SQLSTATE,
   PARTICIPANT_REGION_SQLSTATE,
   REGION_DUAL_ENTRY_SQLSTATE,
@@ -14,7 +15,12 @@ import {
   ENTRY_FREE_TEXT_MAX_LENGTH,
   ENTRY_NAME_MAX_LENGTH,
 } from '@regional-quiz/shared';
-import {DB_URL, isDbReachable} from '../test-support/db';
+import {
+  DB_URL,
+  isDbReachable,
+  SUPABASE_SECRET_KEY,
+  SUPABASE_URL,
+} from '../test-support/db';
 import {
   createEntryRow,
   createTournamentAndRegulation,
@@ -68,8 +74,8 @@ describe.skipIf(!dbReachable)(
         returning id
       `;
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${region.id}, ${testEmail}, 'hash')
+        insert into participants (email, password_hash)
+        values (${testEmail}, 'hash')
         returning id
       `;
       const entryInput = {
@@ -125,10 +131,10 @@ describe.skipIf(!dbReachable)(
   },
 );
 
-// The only place the rule of `regions.allows_dual_entry` is enforced, and the
-// backstop for `claim_participant_region()` (migration 0041). `createEntry()`
-// has no check of its own for the former (#200): these tests are what pin the
-// rule down.
+// The only place the rule of `regions.allows_dual_entry` (#200) and the rule
+// against two regions on one question set (#308) are enforced (migration
+// 0041, the latter as redefined in 0043). `createEntry()` has no check of its
+// own for either: these tests are what pin the rules down.
 describe.skipIf(!dbReachable)(
   'check_entry_seat() (local Supabase integration)',
   () => {
@@ -164,8 +170,8 @@ describe.skipIf(!dbReachable)(
         shinjinou: await seedTournament('shinjinou'),
       };
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${region.id}, ${testEmail}, 'hash')
+        insert into participants (email, password_hash)
+        values (${testEmail}, 'hash')
         returning id
       `;
       const participantId = participant.id as string;
@@ -518,35 +524,164 @@ describe.skipIf(!dbReachable)(
       expect(otherRegionEntry).toBe(PARTICIPANT_REGION_SQLSTATE);
     });
 
-    // Migrations run before the Worker is deployed, so the Worker of the
-    // previous release writes re-entries directly for a while after 0041.
-    it('still checks a re-entry written directly to the table', async () => {
-      const {participantId, entryFor} = await seedRegion(false);
-      const [first] = await sql`
+    // An update straight to the table locks the entry before the trigger can
+    // take the participant, the order a takeover deadlocks against. The Worker
+    // that wrote re-entries that way is gone, so the trigger refuses it
+    // (0057, #261) -- even where the seat itself would be allowed.
+    it('refuses a re-entry written directly to the table', async () => {
+      const {participantId, entryFor} = await seedRegion(true);
+      const [cancelled] = await sql`
         insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
         returning id
       `;
-      const [second] = await sql`
-        insert into entries ${sql(entryFor('shinjinou', 'cancelled'))}
-        returning id
-      `;
-      const directly = (id: string) => sql`
+
+      const toPending = await refusalOf(sql`
         update entries
         set status = 'pending_verification', cancelled_at = null
-        where id = ${id} and status = 'cancelled'
-        returning id
-      `;
+        where id = ${cancelled.id} and status = 'cancelled'
+      `);
+      const toConfirmed = await refusalOf(sql`
+        update entries set status = 'confirmed' where id = ${cancelled.id}
+      `);
 
-      const [reentered] = await directly(first.id);
-      const code = await refusalOf(directly(second.id));
-
-      expect(reentered.id).toBe(first.id);
-      expect(code).toBe(REGION_DUAL_ENTRY_SQLSTATE);
+      expect(toPending).toBe(DIRECT_REENTRY_SQLSTATE);
+      expect(toConfirmed).toBe(DIRECT_REENTRY_SQLSTATE);
       const [row] = await sql`
         select count(*)::int as live from entries
         where participant_id = ${participantId} and status <> 'cancelled'
       `;
-      expect(row.live).toBe(1);
+      expect(row.live).toBe(0);
+    });
+
+    // Refused ahead of the participant lock: the update already holds the
+    // entry row, and waiting for the participant there is the inverted order.
+    it('refuses a direct re-entry without waiting for the participant row', async () => {
+      const {participantId, entryFor} = await seedRegion(true);
+      const [cancelled] = await sql`
+        insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
+        returning id
+      `;
+
+      const holder = await sql.reserve();
+      try {
+        await holder`begin`;
+        await holder`
+          select 1 from participants where id = ${participantId}
+          for no key update
+        `;
+        // Waiting for the lock would end as `55P03` instead.
+        const code = await refusalOf(
+          sql.begin(async tx => {
+            await tx`set local lock_timeout = '2s'`;
+            await tx`
+              update entries set status = 'pending_verification'
+              where id = ${cancelled.id}
+            `;
+          }),
+        );
+        await holder`commit`;
+
+        expect(code).toBe(DIRECT_REENTRY_SQLSTATE);
+      } finally {
+        await releaseClean(holder);
+      }
+    });
+
+    // What the function lets through is the one row it was called for, and
+    // only its own update: the rest of the transaction is refused as before.
+    it('lets no other direct update through after a re-entry', async () => {
+      const {participantId, entryFor} = await seedRegion(true);
+      const [reentered] = await sql`
+        insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
+        returning id
+      `;
+      const [other] = await sql`
+        insert into entries ${sql(entryFor('shinjinou', 'cancelled'))}
+        returning id
+      `;
+
+      const conn = await sql.reserve();
+      const directly = (id: string) => conn`
+        update entries set status = 'pending_verification' where id = ${id}
+      `;
+      try {
+        await conn`begin`;
+        await conn`
+          select * from reenter_cancelled_entry(
+            ${reentered.id}, ${participantId}, '鈴木花子', 'スズキハナコ',
+            '花子', null, '{}'
+          )
+        `;
+        await conn`
+          update entries set status = 'cancelled' where id = ${reentered.id}
+        `;
+        await conn`savepoint after_reentry`;
+        const sameRow = await refusalOf(directly(reentered.id));
+        await conn`rollback to savepoint after_reentry`;
+        const otherRow = await refusalOf(directly(other.id));
+        await conn`rollback`;
+
+        expect(sameRow).toBe(DIRECT_REENTRY_SQLSTATE);
+        expect(otherRow).toBe(DIRECT_REENTRY_SQLSTATE);
+      } finally {
+        await releaseClean(conn);
+      }
+    });
+
+    // Naming the row by hand gets past the refusal -- it guards against code
+    // that forgot the function, not against whoever can run SQL -- but not
+    // past the checks on the seat itself.
+    it('still checks the seat of a direct update that names its row', async () => {
+      const {entryFor} = await seedRegion(false);
+      const [cancelled] = await sql`
+        insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
+        returning id
+      `;
+      await sql`insert into entries ${sql(entryFor('shinjinou'))}`;
+
+      const code = await refusalOf(
+        sql.begin(async tx => {
+          await tx`
+            select set_config(
+              'app.reentering_entry_id', ${cancelled.id}::text, true
+            )
+          `;
+          await tx`
+            update entries set status = 'pending_verification'
+            where id = ${cancelled.id}
+          `;
+        }),
+      );
+
+      expect(code).toBe(REGION_DUAL_ENTRY_SQLSTATE);
+    });
+
+    // What `rollbackEntry()` writes when a re-entry fails after the row was
+    // taken, and what a cancellation writes: neither takes a seat, so the
+    // refusal doesn't reach them.
+    it('lets a direct update put a row back into its cancellation', async () => {
+      const {participantId, entryFor} = await seedRegion(true);
+      const [cancelled] = await sql`
+        insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
+        returning id
+      `;
+      await reenter(sql, cancelled.id, participantId);
+
+      const back = await refusalOf(sql`
+        update entries
+        set status = 'cancelled', cancelled_at = now(), name = '元の名前'
+        where id = ${cancelled.id}
+      `);
+      const edited = await refusalOf(sql`
+        update entries set name = '直した名前' where id = ${cancelled.id}
+      `);
+
+      expect(back).toBeUndefined();
+      expect(edited).toBeUndefined();
+      const [row] = await sql`
+        select status, name from entries where id = ${cancelled.id}
+      `;
+      expect(row).toEqual({status: 'cancelled', name: '直した名前'});
     });
 
     // What `take_over_unverified_participant()` deadlocked against: an update
@@ -587,9 +722,6 @@ describe.skipIf(!dbReachable)(
 
     it('sees the row a takeover deleted while it waited for the lock', async () => {
       const {participantId, entryFor} = await seedRegion(false);
-      const [regionRow] = await sql`
-        select region_id from participants where id = ${participantId}
-      `;
       const [entry] = await sql`
         insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
         returning id
@@ -601,7 +733,7 @@ describe.skipIf(!dbReachable)(
         await takingOver`begin`;
         await takingOver`
           select take_over_unverified_participant(
-            ${participantId}, 'new-hash', ${regionRow.region_id}
+            ${participantId}, 'new-hash'
           )
         `;
         const reentry = reenter(sql, entry.id, participantId).execute();
@@ -618,9 +750,6 @@ describe.skipIf(!dbReachable)(
 
     it('does not deadlock a re-entry with a takeover', async () => {
       const {participantId, entryFor} = await seedRegion(false);
-      const [regionRow] = await sql`
-        select region_id from participants where id = ${participantId}
-      `;
       const takingOver = new SQL(DB_URL);
       const refusals: Array<string | undefined> = [];
 
@@ -636,7 +765,7 @@ describe.skipIf(!dbReachable)(
               refusalOf(reenter(sql, entry.id, participantId)),
               refusalOf(takingOver`
                 select take_over_unverified_participant(
-                  ${participantId}, 'new-hash', ${regionRow.region_id}
+                  ${participantId}, 'new-hash'
                 )
               `),
             ])),
@@ -713,7 +842,8 @@ describe.skipIf(!dbReachable)(
       await sql`insert into entries ${sql(entryFor('saikyoi'))}`;
 
       // `errno` is where Bun's SQL client puts the SQLSTATE; the same code
-      // reaches `lib/entry-submission.ts` as `error.code` through supabase-js.
+      // reaches `writeEntry()` in `lib/entry-write.ts` as `error.code` through
+      // supabase-js.
       let raised: {errno?: string; message?: string} | undefined;
       try {
         await sql`insert into entries ${sql(entryFor('shinjinou'))}`;
@@ -740,23 +870,21 @@ describe.skipIf(!dbReachable)(
       expect(count).toBe(2);
     });
 
-    // The backstop for `claim_participant_region_for_tournament()` (0043): a
-    // submission that passed it just before a concurrent one took a seat in
-    // another region on the same question set.
+    // Nothing checks this ahead of the write (#308): the trigger alone
+    // refuses a seat in another region on the same question set (0043).
     it('refuses a seat while another region on the same question set is held', async () => {
       const {participantId, entryFor} = await seedRegion(false);
-      await sql`insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}`;
+      const [cancelled] = await sql`
+        insert into entries ${sql(entryFor('saikyoi', 'cancelled'))}
+        returning id
+      `;
       const otherTournamentId = await seedOtherRegionTournament('moved');
       await sql`insert into entries ${sql({
         ...entryFor('saikyoi'),
         tournament_id: otherTournamentId,
       })}`;
 
-      const code = await refusalOf(sql`
-        update entries set status = 'pending_verification'
-        where participant_id = ${participantId}
-          and tournament_id = ${entryFor('saikyoi').tournament_id}
-      `);
+      const code = await refusalOf(reenter(sql, cancelled.id, participantId));
 
       expect(code).toBe(PARTICIPANT_REGION_SQLSTATE);
     });
@@ -962,6 +1090,10 @@ describe.skipIf(!dbReachable)(
       expect(code).toBe(REGION_DUAL_ENTRY_SQLSTATE);
     });
 
+    // Only Workers from before #308 call this. It stays until they are gone
+    // (#309's second stage), and has to keep answering for the participants
+    // newer Workers create, which have no `region_id` (0056): the answer is
+    // the same, and there is no region to move.
     it('claims a region by tournament, refusing only the same question set', async () => {
       const {participantId, entryFor} = await seedRegion(false);
       await sql`insert into entries ${sql(entryFor('saikyoi'))}`;
@@ -984,51 +1116,53 @@ describe.skipIf(!dbReachable)(
       const [{region_id: regionId}] = await sql`
         select region_id from participants where id = ${participantId}
       `;
-      const [{region_id: ownSetRegionId}] = await sql`
-        select region_id from tournaments where id = ${ownSetTournamentId}
-      `;
 
       expect(sameSet).toBe(false);
       expect(ownSet).toBe(true);
-      expect(regionId).toBe(ownSetRegionId);
+      expect(regionId).toBeNull();
     });
 
-    it('moves a participant only while nothing holds their old region', async () => {
-      const {participantId, entryFor} = await seedRegion(false);
-      const [otherRegion] = await sql`
-        insert into regions (slug, name, allows_dual_entry)
-        values (${testRegionSlug + '-claim'}, 'テスト地域', false)
-        returning id
+    it('still moves the region of a participant an older Worker created', async () => {
+      const {participantId} = await seedRegion(false);
+      const tournamentId = await seedOtherRegionTournament('claim-legacy');
+      const [{region_id: tournamentRegionId}] = await sql`
+        select region_id from tournaments where id = ${tournamentId}
       `;
-      const claim = async () => {
-        const [row] = await sql`
-          select claim_participant_region(
-            ${participantId}, ${otherRegion.id}
-          ) as claimed
-        `;
-        return row.claimed as boolean;
-      };
-      await sql`insert into entries ${sql(entryFor('saikyoi'))}`;
+      const [{id: startingRegionId}] = await sql`
+        select id from regions where slug = ${testRegionSlug}
+      `;
+      await sql`
+        update participants set region_id = ${startingRegionId}
+        where id = ${participantId}
+      `;
 
-      const whileLive = await claim();
-      await sql`update entries set status = 'cancelled'
-        where participant_id = ${participantId}`;
-      const onceCancelled = await claim();
+      const [{claimed}] = await sql`
+        select claim_participant_region_for_tournament(
+          ${participantId}, ${tournamentId}
+        ) as claimed
+      `;
+
       const [{region_id: regionId}] = await sql`
         select region_id from participants where id = ${participantId}
       `;
-      await sql`delete from entries where participant_id = ${participantId}`;
-      await sql`delete from participants where id = ${participantId}`;
-      await sql`delete from regions where id = ${otherRegion.id}`;
-
-      expect(whileLive).toBe(false);
-      expect(onceCancelled).toBe(true);
-      expect(regionId).toBe(otherRegion.id);
+      expect(claimed).toBe(true);
+      expect(regionId).toBe(tournamentRegionId);
     });
 
-    // `claim_participant_region_for_tournament()` and `check_entry_seat()`
-    // take the participant row in turn, which is all that keeps these two apart.
-    it('never leaves a participant in two regions when moving concurrently', async () => {
+    // 0055 (#308). `claim_participant_region_for_tournament()` above stays
+    // until `participants.region_id` is dropped (#309's second stage).
+    it('no longer has the region-only claim_participant_region()', async () => {
+      const [{oid}] = await sql`
+        select to_regprocedure('claim_participant_region(uuid, uuid)') as oid
+      `;
+
+      expect(oid).toBeNull();
+    });
+
+    // Each write's `check_entry_seat()` takes the participant row in turn,
+    // which is all that keeps these two apart: nothing is checked ahead of
+    // the writes (#308).
+    it('never leaves a participant in two regions when entering both concurrently', async () => {
       const {participantId, entryFor} = await seedRegion(false);
       const [otherRegion] = await sql`
         insert into regions (slug, name, allows_dual_entry)
@@ -1054,26 +1188,12 @@ describe.skipIf(!dbReachable)(
 
       for (let round = 0; round < 20; round++) {
         await sql`delete from entries where participant_id = ${participantId}`;
-        await sql`
-          update participants
-          set region_id = (select id from regions where slug = ${testRegionSlug})
-          where id = ${participantId}
-        `;
         await Promise.all([
           sql`insert into entries ${sql(original)}`.then(() => {}, refused),
-          (async () => {
-            const [{claimed}] = await moving`
-              select claim_participant_region_for_tournament(
-                ${participantId}, ${otherTournament.id}
-              ) as claimed
-            `;
-            if (claimed) {
-              await moving`insert into entries ${moving({
-                ...original,
-                tournament_id: otherTournament.id,
-              })}`;
-            }
-          })().catch(refused),
+          moving`insert into entries ${moving({
+            ...original,
+            tournament_id: otherTournament.id,
+          })}`.then(() => {}, refused),
         ]);
         const [{regions}] = await sql`
           select count(distinct t.region_id)::int as regions
@@ -1090,10 +1210,9 @@ describe.skipIf(!dbReachable)(
       await sql`delete from tournaments where id = ${otherTournament.id}`;
       await sql`delete from regions where id = ${otherRegion.id}`;
 
-      expect(Math.max(...crossRegionCounts)).toBe(1);
-      expect(
-        [...refusals].filter(code => code !== PARTICIPANT_REGION_SQLSTATE),
-      ).toEqual([]);
+      // Exactly one of the two gets the seat, every round.
+      expect(crossRegionCounts).toEqual(Array.from({length: 20}, () => 1));
+      expect([...refusals]).toEqual([PARTICIPANT_REGION_SQLSTATE]);
     });
 
     it('does not count a cancelled entry as occupying the region', async () => {
@@ -1415,8 +1534,8 @@ describe.skipIf(!dbReachable)(
         returning id
       `;
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${region.id}, ${`p-${crypto.randomUUID()}@${emailDomain}`}, 'x')
+        insert into participants (email, password_hash)
+        values (${`p-${crypto.randomUUID()}@${emailDomain}`}, 'x')
         returning id
       `;
       return {
@@ -1674,8 +1793,8 @@ describe.skipIf(!dbReachable)(
       status: string,
     ): Promise<void> {
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${tournament.regionId}, ${email}, 'hash')
+        insert into participants (email, password_hash)
+        values (${email}, 'hash')
         returning id
       `;
       await sql`insert into entries ${sql({
@@ -2098,8 +2217,8 @@ describe.skipIf(!dbReachable)(
       tournamentId: string;
     }): Promise<string> {
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${tournament.regionId}, ${testEmail}, 'hash')
+        insert into participants (email, password_hash)
+        values (${testEmail}, 'hash')
         returning id
       `;
       const [entry] = await sql`
@@ -2226,8 +2345,8 @@ describe.skipIf(!dbReachable)(
         returning id
       `;
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${region.id}, ${testEmail}, 'hash')
+        insert into participants (email, password_hash)
+        values (${testEmail}, 'hash')
         returning id
       `;
       return {
@@ -2466,11 +2585,6 @@ describe.skipIf(!dbReachable)('indexes (local Supabase integration)', () => {
     expect(indexes.length).toBeGreaterThan(0);
   });
 
-  it('participants has an index on region_id', async () => {
-    const indexes = await indexesLeadingWith('participants', 'region_id');
-    expect(indexes.length).toBeGreaterThan(0);
-  });
-
   it('staff_accounts has an index on region_id', async () => {
     const indexes = await indexesLeadingWith('staff_accounts', 'region_id');
     expect(indexes.length).toBeGreaterThan(0);
@@ -2532,8 +2646,8 @@ describe.skipIf(!dbReachable)(
         returning id
       `;
       const [participant] = await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${region.id}, ${suffix + '@' + testEmailDomain}, 'old-hash')
+        insert into participants (email, password_hash)
+        values (${suffix + '@' + testEmailDomain}, 'old-hash')
         returning id
       `;
       /**
@@ -2670,28 +2784,22 @@ describe.skipIf(!dbReachable)(
         insert into email_verification_tokens (entry_id, token_hash, expires_at)
         values (${pendingId}, 'db-schema-takeover-token', now() + interval '1 day')
       `;
-      const [other] = await sql`
-        insert into regions (slug, name)
-        values (${testRegionSlug + '-takeover-other'}, '別の地域')
-        returning id
-      `;
 
       // As JSON, the way PostgREST hands the array to the app; Bun's client
       // would otherwise leave a `uuid[]` as its text literal.
       const [{tookOver}] = await sql`
         select to_jsonb(take_over_unverified_participant(
-          ${participantId}, 'new-hash', ${other.id}
+          ${participantId}, 'new-hash'
         )) as "tookOver"
       `;
 
       // The pending entry it withdrew, for the new entry's mail to report.
       expect(tookOver).toEqual([tournament.tournament_id]);
       const [row] = await sql`
-        select region_id, password_hash, email_verified_at from participants
+        select password_hash, email_verified_at from participants
         where id = ${participantId}
       `;
       expect(row).toEqual({
-        region_id: other.id,
         password_hash: 'new-hash',
         email_verified_at: null,
       });
@@ -2700,8 +2808,42 @@ describe.skipIf(!dbReachable)(
       ).toHaveLength(0);
     });
 
+    // A Worker from before 0056 (#309) is still running while the migration
+    // is applied, and sends `p_region_id`. Through PostgREST, because which
+    // function a set of named arguments resolves to is its decision; the
+    // newer Worker's two-argument call goes the same way in
+    // `entry-submission.test.ts`.
+    it('take_over_unverified_participant still takes the p_region_id of an older Worker, and ignores it', async () => {
+      const {participantId, regionId} = await seed('takeover-legacy');
+
+      const response = await fetch(
+        `${SUPABASE_URL}/rest/v1/rpc/take_over_unverified_participant`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: SUPABASE_SECRET_KEY,
+            Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            p_participant_id: participantId,
+            p_password_hash: 'new-hash',
+            p_region_id: regionId,
+          }),
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect((await response.json()) as unknown).toEqual([]);
+      const [row] = await sql`
+        select region_id, password_hash from participants
+        where id = ${participantId}
+      `;
+      expect(row).toEqual({region_id: null, password_hash: 'new-hash'});
+    });
+
     it('take_over_unverified_participant leaves a verified account alone', async () => {
-      const {participantId, regionId} = await seed('takeover-verified');
+      const {participantId} = await seed('takeover-verified');
       await sql`
         update participants set email_verified_at = now()
         where id = ${participantId}
@@ -2709,7 +2851,7 @@ describe.skipIf(!dbReachable)(
 
       const [{tookOver}] = await sql`
         select take_over_unverified_participant(
-          ${participantId}, 'new-hash', ${regionId}
+          ${participantId}, 'new-hash'
         ) as "tookOver"
       `;
 
@@ -2723,12 +2865,12 @@ describe.skipIf(!dbReachable)(
     // Belt and braces for an account the backfill missed: a confirmed entry
     // proves the address whatever the participant row says.
     it('take_over_unverified_participant leaves an account with a confirmed entry alone', async () => {
-      const {participantId, regionId, enter} = await seed('takeover-confirmed');
+      const {participantId, enter} = await seed('takeover-confirmed');
       await enter('confirmed', '2026-05-01T00:00:00Z');
 
       const [{tookOver}] = await sql`
         select take_over_unverified_participant(
-          ${participantId}, 'new-hash', ${regionId}
+          ${participantId}, 'new-hash'
         ) as "tookOver"
       `;
 
@@ -2741,7 +2883,7 @@ describe.skipIf(!dbReachable)(
     // started with. The confirmation here stamps only the entry, as one
     // the backfill missed would look.
     it('take_over_unverified_participant sees an entry confirmed while it waited for the lock', async () => {
-      const {participantId, regionId, enter} = await seed('takeover-waiting');
+      const {participantId, enter} = await seed('takeover-waiting');
       const entryId = await enter('pending_verification', null);
 
       const confirming = await sql.reserve();
@@ -2758,7 +2900,7 @@ describe.skipIf(!dbReachable)(
         `;
         const takeOver = sql`
           select to_jsonb(take_over_unverified_participant(
-            ${participantId}, 'new-hash', ${regionId}
+            ${participantId}, 'new-hash'
           )) as "tookOver"
         `.execute();
         // Long enough for the takeover to be queued on the lock.
@@ -3012,6 +3154,533 @@ describe.skipIf(!dbReachable)(
 
       expect((await confirmedAtOf(entryId)).confirmed_at).not.toBeNull();
       expect(errno).toBe('23514');
+    });
+  },
+);
+
+// The functions that serialize on a tournament hold its row
+// `for no key update`: against each other, and not against the foreign key
+// check of a new entry. And an entry takes its verification tokens with it
+// (#313, 0058).
+describe.skipIf(!dbReachable)(
+  'tournament row locks and the token cascade (local Supabase integration)',
+  () => {
+    const sql = new SQL(DB_URL);
+    const regionSlug = 'tournament-lock-test-region';
+    const emailDomain = 'tournament-lock-test.example.com';
+    // What Postgres raises for `nowait` and for `lock_timeout`.
+    const LOCK_NOT_AVAILABLE_SQLSTATE = '55P03';
+    const FOREIGN_KEY_VIOLATION_SQLSTATE = '23503';
+    let suffix = 0;
+
+    afterAll(async () => {
+      await deleteTestRegionRows(sql, regionSlug, emailDomain);
+      await sql.close();
+    });
+
+    function createFixture(
+      capacity: number | null = null,
+    ): Promise<TournamentFixture> {
+      suffix += 1;
+      return createTournamentAndRegulation(sql, `${regionSlug}-${suffix}`, {
+        capacity,
+      });
+    }
+
+    async function refusalOf(query: PromiseLike<unknown>) {
+      try {
+        await query;
+        return undefined;
+      } catch (e: unknown) {
+        const {errno} = e as {errno?: string};
+        if (!errno) {
+          throw e;
+        }
+        return errno;
+      }
+    }
+
+    /** The backend id of a reserved connection, to watch it wait. */
+    async function backendPid(db: SQL): Promise<number> {
+      const [row] = await db`select pg_backend_pid() as pid`;
+      return (row as {pid: number}).pid;
+    }
+
+    /** Resolves once backend `pid` is waiting on a lock. */
+    async function waitUntilLockWaiting(pid: number): Promise<void> {
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const [row] = await sql`
+          select exists (
+            select 1 from pg_stat_activity
+            where pid = ${pid} and wait_event_type = 'Lock'
+          ) as waiting
+        `;
+        if ((row as {waiting: boolean}).waiting) {
+          return;
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`backend ${pid} never waited on a lock`);
+        }
+        await Bun.sleep(10);
+      }
+    }
+
+    /** Hands a reserved connection back with no transaction or timeout. */
+    async function releaseClean(conn: ReservedSQL) {
+      try {
+        await conn`rollback`;
+        await conn`set lock_timeout = 0`;
+      } finally {
+        conn.release();
+      }
+    }
+
+    /** A committed participant with no entry yet. */
+    async function createParticipant(): Promise<string> {
+      const [participant] = await sql`
+        insert into participants (email, password_hash)
+        values (${`p-${crypto.randomUUID()}@${emailDomain}`}, 'x')
+        returning id
+      `;
+      return participant.id as string;
+    }
+
+    function insertEntry(db: SQL, tournamentId: string, participantId: string) {
+      return db`
+        insert into entries (
+          participant_id, tournament_id, name, furigana, display_name
+        ) values (
+          ${participantId}, ${tournamentId}, '山田太郎', 'ヤマダタロウ', '太郎'
+        )
+      `;
+    }
+
+    function insertToken(db: SQL, entryId: string) {
+      return db`
+        insert into email_verification_tokens (entry_id, token_hash, expires_at)
+        values (${entryId}, ${crypto.randomUUID()}, now() + interval '1 hour')
+      `;
+    }
+
+    async function tokenCountOf(entryId: string): Promise<number> {
+      const [{count}] = await sql`
+        select count(*)::integer as count from email_verification_tokens
+        where entry_id = ${entryId}
+      `;
+      return count as number;
+    }
+
+    /** Ends the tournament's entry period, as a reset requires. */
+    async function closeEntryPeriod(f: TournamentFixture): Promise<void> {
+      await sql`
+        update tournaments set entry_closes_at = '2020-06-01T00:00:00Z'
+        where id = ${f.tournamentId}
+      `;
+    }
+
+    // Each seeds what its function needs to get as far as the tournament
+    // row, and returns the call that then holds it.
+    const holders: Array<{
+      name: string;
+      seed: (f: TournamentFixture) => Promise<(db: SQL) => Promise<unknown[]>>;
+    }> = [
+      {
+        name: 'confirm_entry_by_token()',
+        seed: async f => {
+          const {entryId} = await createEntryRow(sql, f, emailDomain);
+          const hash = await hashToken(
+            await createVerificationToken(sql, entryId),
+          );
+          return db => db`select confirm_entry_by_token(${hash})`;
+        },
+      },
+      {
+        name: 'promote_waitlisted_entries()',
+        seed: async f => {
+          await createEntryRow(sql, f, emailDomain, {
+            status: 'waitlisted',
+            waitlistPosition: 1,
+          });
+          return db =>
+            db`select * from promote_waitlisted_entries(${f.tournamentId})`;
+        },
+      },
+      {
+        name: 'cancel_own_entry()',
+        seed: async f => {
+          const {entryId, participantId} = await createEntryRow(
+            sql,
+            f,
+            emailDomain,
+            {status: 'confirmed'},
+          );
+          return db =>
+            db`select * from cancel_own_entry(${entryId}, ${participantId})`;
+        },
+      },
+      {
+        name: 'lapse_expired_pending_entries()',
+        seed: async f => {
+          const {entryId, participantId} = await createEntryRow(
+            sql,
+            f,
+            emailDomain,
+          );
+          await createVerificationToken(sql, entryId, {
+            expiresAt: '2020-01-01T00:00:00Z',
+          });
+          return db =>
+            db`select * from lapse_expired_pending_entries(${participantId})`;
+        },
+      },
+      {
+        name: 'reset_tournament_entries()',
+        seed: async f => {
+          await createEntryRow(sql, f, emailDomain);
+          await closeEntryPeriod(f);
+          return db =>
+            db`select * from reset_tournament_entries(${f.tournamentId}, true)`;
+        },
+      },
+      {
+        name: 'sync_form_field_defs()',
+        seed: async f => db =>
+          db`select 1 from sync_form_field_defs(${f.tournamentId}, '[]'::jsonb)`,
+      },
+      {
+        name: 'sync_regulations()',
+        seed: async f => {
+          const regulations = JSON.stringify([
+            {id: f.regulationId, label: '書き換えたレギュレーション'},
+          ]);
+          return db => db`
+            select 1 from sync_regulations(
+              ${f.tournamentId}, ${regulations}::text::jsonb
+            )
+          `;
+        },
+      },
+    ];
+
+    for (const {name, seed} of holders) {
+      it(`${name} holds the tournament against its peers, and not against a new entry`, async () => {
+        const f = await createFixture();
+        const call = await seed(f);
+        const participantId = await createParticipant();
+
+        const holder = await sql.reserve();
+        const other = await sql.reserve();
+        try {
+          await holder`begin`;
+          const rows = await call(holder);
+          // Any wait on the uncommitted call fails the insert below.
+          await other`set lock_timeout = '1s'`;
+
+          const entry = await refusalOf(
+            insertEntry(other, f.tournamentId, participantId),
+          );
+          const keyShare = await refusalOf(other`
+            select 1 from tournaments where id = ${f.tournamentId}
+            for key share nowait
+          `);
+          // What every one of these functions, and any update of the
+          // tournament, asks for.
+          const peer = await refusalOf(other`
+            select 1 from tournaments where id = ${f.tournamentId}
+            for no key update nowait
+          `);
+
+          // The call got as far as its lock rather than returning early.
+          expect(rows).toHaveLength(1);
+          expect(entry).toBeUndefined();
+          expect(keyShare).toBeUndefined();
+          expect(peer).toBe(LOCK_NOT_AVAILABLE_SQLSTATE);
+        } finally {
+          await releaseClean(other);
+          await releaseClean(holder);
+        }
+      });
+    }
+
+    it('still hands the last seat to one of two links followed at once', async () => {
+      const f = await createFixture(1);
+      const {entryId: first} = await createEntryRow(sql, f, emailDomain);
+      const {entryId: second} = await createEntryRow(sql, f, emailDomain);
+      const firstHash = await hashToken(
+        await createVerificationToken(sql, first),
+      );
+      const secondHash = await hashToken(
+        await createVerificationToken(sql, second),
+      );
+
+      const holder = await sql.reserve();
+      const waiter = await sql.reserve();
+      let queued: PromiseLike<unknown> | undefined;
+      try {
+        const waiterPid = await backendPid(waiter);
+        await holder`begin`;
+        const [seated] = await holder`
+          select confirm_entry_by_token(${firstHash}) as status
+        `;
+        const confirming = waiter`
+          select confirm_entry_by_token(${secondHash}) as status
+        `.execute();
+        queued = confirming;
+        await waitUntilLockWaiting(waiterPid);
+        await holder`commit`;
+        const [late] = await confirming;
+
+        expect(seated.status).toBe('confirmed');
+        expect(late.status).toBe('waitlisted');
+      } finally {
+        await Promise.allSettled([queued]);
+        await releaseClean(waiter);
+        await releaseClean(holder);
+      }
+    });
+
+    it('makes a promotion wait for a confirmation, and count its seat', async () => {
+      const f = await createFixture(1);
+      const {entryId: pending} = await createEntryRow(sql, f, emailDomain);
+      const hash = await hashToken(await createVerificationToken(sql, pending));
+      const {entryId: waiting} = await createEntryRow(sql, f, emailDomain, {
+        status: 'waitlisted',
+        waitlistPosition: 1,
+      });
+
+      const holder = await sql.reserve();
+      const waiter = await sql.reserve();
+      let queued: PromiseLike<unknown> | undefined;
+      try {
+        const waiterPid = await backendPid(waiter);
+        await holder`begin`;
+        // A seat is free with someone queued for it, so the link queues
+        // behind them: the promotion has to see that row to renumber it.
+        await holder`select confirm_entry_by_token(${hash})`;
+        const promoting = waiter`
+          select entry_id from promote_waitlisted_entries(${f.tournamentId})
+        `.execute();
+        queued = promoting;
+        await waitUntilLockWaiting(waiterPid);
+        await holder`commit`;
+        const promoted = await promoting;
+
+        expect(promoted.map((row: {entry_id: string}) => row.entry_id)).toEqual(
+          [waiting],
+        );
+        const [row] = await sql`
+          select status, waitlist_position from entries where id = ${pending}
+        `;
+        expect(row).toEqual({status: 'waitlisted', waitlist_position: 1});
+      } finally {
+        await Promise.allSettled([queued]);
+        await releaseClean(waiter);
+        await releaseClean(holder);
+      }
+    });
+
+    it('deletes the verification tokens of a deleted entry', async () => {
+      const f = await createFixture();
+      const {entryId} = await createEntryRow(sql, f, emailDomain);
+      const {entryId: kept} = await createEntryRow(sql, f, emailDomain);
+      await insertToken(sql, entryId);
+      await insertToken(sql, entryId);
+      await insertToken(sql, kept);
+
+      await sql`delete from entries where id = ${entryId}`;
+
+      const [constraint] = await sql`
+        select confdeltype::text as on_delete from pg_constraint
+        where conname = 'email_verification_tokens_entry_id_fkey'
+      `;
+      expect(constraint.on_delete).toBe('c');
+      expect(await tokenCountOf(entryId)).toBe(0);
+      expect(await tokenCountOf(kept)).toBe(1);
+    });
+
+    // Before the cascade, a token added between the function's own delete of
+    // the tokens and its delete of the entries failed the whole reset, and
+    // it locked every entry row to keep one out.
+    it('resets a tournament through a link being resent at that moment', async () => {
+      const f = await createFixture();
+      const {entryId} = await createEntryRow(sql, f, emailDomain);
+      await insertToken(sql, entryId);
+      await closeEntryPeriod(f);
+
+      const resending = await sql.reserve();
+      const resetting = await sql.reserve();
+      let queued: PromiseLike<unknown> | undefined;
+      try {
+        const resettingPid = await backendPid(resetting);
+        await resending`begin`;
+        await insertToken(resending, entryId);
+        const reset = resetting`
+          select * from reset_tournament_entries(${f.tournamentId}, true)
+        `.execute();
+        queued = reset;
+        await waitUntilLockWaiting(resettingPid);
+        await resending`commit`;
+
+        expect(await reset).toEqual([
+          {
+            deleted_entry_count: 1,
+            deleted_participant_count: 1,
+            kept_participant_count: 0,
+          },
+        ]);
+        expect(await tokenCountOf(entryId)).toBe(0);
+      } finally {
+        await Promise.allSettled([queued]);
+        await releaseClean(resetting);
+        await releaseClean(resending);
+      }
+    });
+
+    it('fails the resend, not the reset, when the reset got there first', async () => {
+      const f = await createFixture();
+      const {entryId} = await createEntryRow(sql, f, emailDomain);
+      await closeEntryPeriod(f);
+
+      const resetting = await sql.reserve();
+      const resending = await sql.reserve();
+      try {
+        const resendingPid = await backendPid(resending);
+        await resetting`begin`;
+        const [counts] = await resetting`
+          select * from reset_tournament_entries(${f.tournamentId}, false)
+        `;
+        const resend = refusalOf(insertToken(resending, entryId));
+        await waitUntilLockWaiting(resendingPid);
+        await resetting`commit`;
+
+        expect(counts.deleted_entry_count).toBe(1);
+        expect(await resend).toBe(FOREIGN_KEY_VIOLATION_SQLSTATE);
+        expect(await tokenCountOf(entryId)).toBe(0);
+      } finally {
+        await releaseClean(resending);
+        await releaseClean(resetting);
+      }
+    });
+
+    it('counts the participants of the entries a reset deleted, keeping those entered elsewhere', async () => {
+      const f = await createFixture();
+      // The region's other tournament, which one of the two has entered too.
+      await sql`
+        update regions set allows_dual_entry = true where id = ${f.regionId}
+      `;
+      const [elsewhere] = await sql`
+        insert into tournaments (
+          region_id, type, name, entry_opens_at, entry_closes_at
+        ) values (
+          ${f.regionId}, 'shinjinou', 'もう一方の大会',
+          '2020-01-01T00:00:00Z', '2099-01-01T00:00:00Z'
+        )
+        returning id
+      `;
+      const {participantId: gone} = await createEntryRow(sql, f, emailDomain);
+      const {participantId: kept} = await createEntryRow(sql, f, emailDomain);
+      await insertEntry(sql, elsewhere.id as string, kept);
+      await closeEntryPeriod(f);
+
+      const [counts] = await sql`
+        select * from reset_tournament_entries(${f.tournamentId}, true)
+      `;
+
+      expect(counts).toEqual({
+        deleted_entry_count: 2,
+        deleted_participant_count: 1,
+        kept_participant_count: 1,
+      });
+      const left = await sql`
+        select id from participants where id in (${gone}, ${kept})
+      `;
+      expect(left.map((row: {id: string}) => row.id)).toEqual([kept]);
+    });
+
+    // The function's own delete of the tokens missed one added after it had
+    // locked them, and the delete of the entry then failed on it.
+    it('takes over an account through a link being resent at that moment', async () => {
+      const f = await createFixture();
+      const {entryId, participantId} = await createEntryRow(
+        sql,
+        f,
+        emailDomain,
+      );
+      await insertToken(sql, entryId);
+
+      const resending = await sql.reserve();
+      const takingOver = await sql.reserve();
+      let queued: PromiseLike<unknown> | undefined;
+      try {
+        const takingOverPid = await backendPid(takingOver);
+        await resending`begin`;
+        await insertToken(resending, entryId);
+        const takeOver = takingOver`
+          select take_over_unverified_participant(
+            ${participantId}, 'new-hash'
+          ) as withdrawn
+        `.execute();
+        queued = takeOver;
+        await waitUntilLockWaiting(takingOverPid);
+        await resending`commit`;
+        const [{withdrawn}] = await takeOver;
+
+        expect(withdrawn).toEqual([f.tournamentId]);
+        expect(await tokenCountOf(entryId)).toBe(0);
+        const entries = await sql`
+          select id from entries where participant_id = ${participantId}
+        `;
+        expect(entries).toHaveLength(0);
+      } finally {
+        await Promise.allSettled([queued]);
+        await releaseClean(takingOver);
+        await releaseClean(resending);
+      }
+    });
+
+    // A cancellation locks the tokens and then the entry. The takeover has
+    // to take them in that order too, which the cascade alone would not.
+    it('still locks the tokens before it deletes the entries of a takeover', async () => {
+      const f = await createFixture();
+      const {entryId, participantId} = await createEntryRow(
+        sql,
+        f,
+        emailDomain,
+      );
+      await insertToken(sql, entryId);
+
+      const holder = await sql.reserve();
+      const takingOver = await sql.reserve();
+      let queued: PromiseLike<unknown> | undefined;
+      try {
+        const takingOverPid = await backendPid(takingOver);
+        await holder`begin`;
+        await holder`
+          select 1 from email_verification_tokens where entry_id = ${entryId}
+          for update
+        `;
+        const takeOver = takingOver`
+          select take_over_unverified_participant(
+            ${participantId}, 'new-hash'
+          )
+        `.execute();
+        queued = takeOver;
+        await waitUntilLockWaiting(takingOverPid);
+
+        // Waiting on the tokens, with the entry row still free.
+        const locked = await holder`
+          select id from entries where id = ${entryId} for update nowait
+        `;
+        await holder`commit`;
+        await takeOver;
+
+        expect(locked).toHaveLength(1);
+      } finally {
+        await Promise.allSettled([queued]);
+        await releaseClean(takingOver);
+        await releaseClean(holder);
+      }
     });
   },
 );

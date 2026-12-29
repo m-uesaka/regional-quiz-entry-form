@@ -1,4 +1,5 @@
 import {afterEach, describe, expect, it} from 'bun:test';
+import {createDbClient} from './db';
 import {EntryStatusSchema} from '@regional-quiz/shared';
 import {
   DEFAULT_EXCLUDED_STATUSES,
@@ -45,9 +46,12 @@ describe('fetchTournamentRecipients', () => {
   it('reaches only confirmed and waitlisted entries when no status filter is given', async () => {
     const urls = mockFetch([[row('taro@example.com')]]);
 
-    const result = await fetchTournamentRecipients(ENV, TOURNAMENT_ID);
+    const result = await fetchTournamentRecipients(
+      createDbClient(ENV),
+      TOURNAMENT_ID,
+    );
 
-    expect(result).toEqual({ok: true, recipients: ['taro@example.com']});
+    expect(result).toEqual(['taro@example.com']);
     expect(urls[0]).toContain(`tournament_id=eq.${TOURNAMENT_ID}`);
     expect(decodeURIComponent(urls[0])).toContain(
       'status=in.(confirmed,waitlisted)',
@@ -70,7 +74,11 @@ describe('fetchTournamentRecipients', () => {
     for (const statusFilter of [undefined, 'cancelled'] as const) {
       const urls = mockFetch([[row('taro@example.com')]]);
 
-      await fetchTournamentRecipients(ENV, TOURNAMENT_ID, statusFilter);
+      await fetchTournamentRecipients(
+        createDbClient(ENV),
+        TOURNAMENT_ID,
+        statusFilter,
+      );
 
       expect(decodeURIComponent(urls[0])).toContain(
         'participants!inner(email)',
@@ -83,12 +91,12 @@ describe('fetchTournamentRecipients', () => {
     const urls = mockFetch([[row('taro@example.com')]]);
 
     const result = await fetchTournamentRecipients(
-      ENV,
+      createDbClient(ENV),
       TOURNAMENT_ID,
       'cancelled',
     );
 
-    expect(result).toEqual({ok: true, recipients: ['taro@example.com']});
+    expect(result).toEqual(['taro@example.com']);
     expect(urls[0]).toContain('status=eq.cancelled');
     expect(urls[0]).not.toContain('status=in.');
   });
@@ -102,22 +110,19 @@ describe('fetchTournamentRecipients', () => {
     ]);
 
     const result = await fetchTournamentRecipients(
-      ENV,
+      createDbClient(ENV),
       TOURNAMENT_ID,
       undefined,
       2,
     );
 
-    expect(result).toEqual({
-      ok: true,
-      recipients: [
-        'a@example.com',
-        'b@example.com',
-        'c@example.com',
-        'd@example.com',
-        'e@example.com',
-      ],
-    });
+    expect(result).toEqual([
+      'a@example.com',
+      'b@example.com',
+      'c@example.com',
+      'd@example.com',
+      'e@example.com',
+    ]);
     expect(urls).toHaveLength(4);
   });
 
@@ -132,16 +137,13 @@ describe('fetchTournamentRecipients', () => {
     ]);
 
     const result = await fetchTournamentRecipients(
-      ENV,
+      createDbClient(ENV),
       TOURNAMENT_ID,
       undefined,
       3,
     );
 
-    expect(result).toEqual({
-      ok: true,
-      recipients: ['a@example.com', 'b@example.com', 'c@example.com'],
-    });
+    expect(result).toEqual(['a@example.com', 'b@example.com', 'c@example.com']);
     expect(urls).toHaveLength(4);
     // Each request starts right after the rows actually received, not a
     // full page further on, so no row is skipped.
@@ -157,16 +159,13 @@ describe('fetchTournamentRecipients', () => {
     const urls = mockFetch([[row('a@example.com'), row('b@example.com')], []]);
 
     const result = await fetchTournamentRecipients(
-      ENV,
+      createDbClient(ENV),
       TOURNAMENT_ID,
       undefined,
       2,
     );
 
-    expect(result).toEqual({
-      ok: true,
-      recipients: ['a@example.com', 'b@example.com'],
-    });
+    expect(result).toEqual(['a@example.com', 'b@example.com']);
     expect(urls).toHaveLength(2);
   });
 
@@ -175,7 +174,12 @@ describe('fetchTournamentRecipients', () => {
 
     for (const pageSize of [0, -1, 1.5, Number.NaN]) {
       await expect(
-        fetchTournamentRecipients(ENV, TOURNAMENT_ID, undefined, pageSize),
+        fetchTournamentRecipients(
+          createDbClient(ENV),
+          TOURNAMENT_ID,
+          undefined,
+          pageSize,
+        ),
       ).rejects.toThrow(RangeError);
     }
     expect(urls).toEqual([]);
@@ -184,20 +188,22 @@ describe('fetchTournamentRecipients', () => {
   it('de-duplicates an address that appears on several entries', async () => {
     mockFetch([[row('taro@example.com'), row('taro@example.com')]]);
 
-    const result = await fetchTournamentRecipients(ENV, TOURNAMENT_ID);
+    const result = await fetchTournamentRecipients(
+      createDbClient(ENV),
+      TOURNAMENT_ID,
+    );
 
-    expect(result).toEqual({ok: true, recipients: ['taro@example.com']});
+    expect(result).toEqual(['taro@example.com']);
   });
 
-  it('reports a failed query instead of returning a partial list', async () => {
+  it('throws a failed query instead of returning a partial list', async () => {
     mockFetch([Response.json({message: 'db is down'}, {status: 500})]);
 
-    const result = await fetchTournamentRecipients(ENV, TOURNAMENT_ID);
-
-    expect(result).toEqual({
-      ok: false,
-      status: 500,
-      error: 'db is down',
+    await expect(
+      fetchTournamentRecipients(createDbClient(ENV), TOURNAMENT_ID),
+    ).rejects.toMatchObject({
+      context: 'failed to read the recipients of the bulk mail',
+      cause: {message: 'db is down'},
     });
   });
 });

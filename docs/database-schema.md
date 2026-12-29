@@ -48,7 +48,7 @@ flowchart LR
 基本となるデータモデルの前提は次の通りです。
 
 - **地域(region)** の下に **大会(tournament)** があり、大会は「地域 × 大会種別(最強位 / 新人王)」の組で一意に決まる(`unique (region_id, type)`)。
-- **参加者アカウント(participant)** はメールアドレスで一意。**同じ問題セット(`tournaments.question_set`)の大会**には、地域をまたいで参加できない(`0043`)。既定(`null`)は種別ごとの共通問題なので、何も設定しなければ、地域をまたいで同じ種別の大会(最強位どうし・新人王どうし)には参加できない。別の地域の最強位と新人王には参加できる(`0046`)。独自の問題を使う大会(例: 宮崎と鹿児島)に問題セット名を設定すると、問題セットが違う大会どうしは地域をまたいで参加できる。別の地域のエントリーを受付中にキャンセルしていれば、その地域にも制限はかからない(#236)。`participants.region_id` は最後にエントリーした地域の記録で、判定には使わない。
+- **参加者アカウント(participant)** はメールアドレスで一意。**同じ問題セット(`tournaments.question_set`)の大会**には、地域をまたいで参加できない(`0043`)。既定(`null`)は種別ごとの共通問題なので、何も設定しなければ、地域をまたいで同じ種別の大会(最強位どうし・新人王どうし)には参加できない。別の地域の最強位と新人王には参加できる(`0046`)。独自の問題を使う大会(例: 宮崎と鹿児島)に問題セット名を設定すると、問題セットが違う大会どうしは地域をまたいで参加できる。別の地域のエントリーを受付中にキャンセルしていれば、その地域にも制限はかからない(#236)。参加者アカウントそのものは地域を持たない(`participants.region_id` は廃止の途中で、どこからも読まれない。#309)。
 - **エントリー(entry)** は「participant × tournament」の組ごとに1件のみ(`unique (participant_id, tournament_id)`)。同じ participant が同じ地域の最強位・新人王の両方に entry を持てるかは、地域ごとの設定(`regions.allows_dual_entry`、既定 `false`)で決まる。
 - **フォーム項目定義(form_field_defs)** は大会ごとに YAML から展開して保存する。フロントエンドはこれを読んでフォームを動的生成する。
 
@@ -91,7 +91,7 @@ flowchart TB
 - `pending_verification` → `confirmed` / `waitlisted` は DB 関数 `confirm_entry_by_token()` が行う。
 - `cancelled` への遷移は DB 関数 `cancel_own_entry()` が行う。
 - `waitlisted` → `confirmed`(繰り上げ)は DB 関数 `promote_waitlisted_entries()`(`0037`。それ以前は `promote_next_waitlisted_entry()`)が行う。
-- `cancelled` からの再エントリーは新しい行を作らず、`unique (participant_id, tournament_id)` 制約のため**既存の行を再利用して上書き**する(`apps/backend/src/lib/entry-submission.ts` の `enterTournament()` の書き込み段階 `writeEntry()`)。
+- `cancelled` からの再エントリーは新しい行を作らず、`unique (participant_id, tournament_id)` 制約のため**既存の行を再利用して上書き**する(`apps/backend/src/lib/entry-submission.ts` の `enterTournament()` が呼ぶ書き込み段階 `apps/backend/src/lib/entry-write.ts` の `writeEntry()`)。
 
 ## 3. テーブル定義
 
@@ -104,7 +104,7 @@ flowchart TB
 | `name` | text | not null | 表示名 |
 | `allows_dual_entry` | boolean | not null, default `false` | 同一地域の最強位と新人王の**両方**にエントリーできるか |
 
-`allows_dual_entry` は requirements.md の「両方に参加することができる**ような地域も存在します**」に対応します。既定を `false` にしているのは、現在の「どの地域でも両方に出られる」挙動が仕様の欠落であって意図された既定ではないためで、許可する地域には運用開始前に明示的に `true` を立ててもらいます。判定は `check_entry_seat()` トリガ(マイグレーション `0041`)だけが行い、`cancelled` 以外のエントリーが同一地域の別大会にあれば書き込みを断ります(下記)。`apps/backend/src/lib/entry-submission.ts` の `enterTournament()`(書き込み段階の `writeEntry()`)はこれを 409 に変換します。エントリーポータル(`/portal`)は `GET /api/portal/tournaments` の `regionAllowsDualEntry` でこの設定を受け取り、許可していて最強位・新人王の両方が並んでいる地域に「この地域は最強位と新人王の両方にエントリー可能です(重複エントリー可)」と表示します。地域のルールとしての表示なので、各大会の受付状況(受付開始前 / 受付中 / 受付終了)にかかわらず出します。
+`allows_dual_entry` は requirements.md の「両方に参加することができる**ような地域も存在します**」に対応します。既定を `false` にしているのは、現在の「どの地域でも両方に出られる」挙動が仕様の欠落であって意図された既定ではないためで、許可する地域には運用開始前に明示的に `true` を立ててもらいます。判定は `check_entry_seat()` トリガ(マイグレーション `0041`)だけが行い、`cancelled` 以外のエントリーが同一地域の別大会にあれば書き込みを断ります(下記)。`apps/backend/src/lib/entry-submission.ts` の `enterTournament()`(書き込み段階の `lib/entry-write.ts` の `writeEntry()`)はこれを 409 に変換します。エントリーポータル(`/portal`)は `GET /api/portal/tournaments` の `regionAllowsDualEntry` でこの設定を受け取り、許可していて最強位・新人王の両方が並んでいる地域に「この地域は最強位と新人王の両方にエントリー可能です(重複エントリー可)」と表示します。地域のルールとしての表示なので、各大会の受付状況(受付開始前 / 受付中 / 受付終了)にかかわらず出します。
 
 重複エントリーを認める地域では、最強位と新人王に同じ問題セット(`tournaments.question_set`)を設定できません(`0045`。下記「重複エントリーを認める地域の問題セット」)。
 
@@ -144,14 +144,16 @@ flowchart TB
 
 - `unique (id, tournament_id)`: 一見冗長ですが、これは `entry_regulations` 側の複合外部キー `foreign key (regulation_id, tournament_id) references regulations (id, tournament_id)` を張るために必要です。この複合 FK により、**ある大会のエントリーが別の大会のレギュレーションを参照することが DB レベルで不可能**になります(`0018` より前は同じ複合 FK が `entries` から直接張られていました)。
 - 優先期間の判定ロジックは `packages/shared/src/logic/regulation-eligibility.ts` の `regulationSelectionRefusal()`。「いずれかのレギュレーションの優先期間が現在アクティブなら、選んだ集合にそのうち少なくとも1つが含まれていなければならない。アクティブなものが1つもなければ、選択肢に残っているものの中から何を選んでもよい」という規則です。優先期間は「その条件を満たす参加者だけがエントリーできる」という意味なので、優先対象を1つ選んだうえで他の条件も一緒に申告することは許されます。
-- 一般枠の段階は `closes_with_priority` で決めます(#243)。この設定の枠が 1 つ以上あり、それらの優先期間が**すべて**終わり、どの優先期間も始まった後(`regulation-eligibility.ts` の `arePhasesOver()`)に、次の 2 つが起きます。案内の表示も送信時の検査も同じ判定を使います。
-  - 設定した枠を選択肢から外し、送信も断ります(`selectableRegulations()`)
-  - 設定の無い優先期間のうち、設定した枠のどれかが終わった後に始まったものは、制限でなくなります(`activePriorityRegulations()`)。一般枠に優先期間を設定している既存の大会はこの形です。それより前に始まった優先期間は、終了まで制限が続きます
+- 一般枠の段階は `closes_with_priority` で決めます(#243)。この設定の枠が 1 つ以上あり、それらの優先期間が**すべて**終わり、どの優先期間も始まった後(`regulation-eligibility.ts` の `arePhasesOver()`)に、設定した枠を選択肢から外し、送信も断ります(`selectableRegulations()`)。案内の表示も送信時の検査も同じ判定を使います。設定の無い優先期間は、他の枠の設定に関わらず、開いている間ずっと制限です(`activePriorityRegulations()`)。一般枠のレギュレーションには優先期間を置きません。
 
   枠ごとの終了で外さないのは、`0042` の移行で今の受付条件を保つためです。旧来の推定では、2 段階の優先枠の 1 段階目は 2 段階目の期間中も選べ、優先枠と一般枠の間が空いていれば間も両方選べました。この時点の判定は旧来の推定と同じ式で、設定で変わるのは対象の枠だけです。一般枠の優先期間を空欄にすれば、間は生じません。
 
   設定を列にしているのは、期間が終わっただけでは外せないためです。在住者を優先する期間のように、終わった後も対象者がそのレギュレーションを選ぶ必要がある大会や、レギュレーションが1つだけの大会があります。
-- `0042` のバックフィルは、旧来の `isGeneralPhase()` で実際に枠が外れていた行だけを `true` にしました。旧来の推定は `now` を引数に取りますが、結果が真になるのは「締切(60 秒の許容幅あり)に届く窓があり、そのすべてに、受付開始より後かつ締切に届く前に終わった別の窓が先行する」という時刻によらない条件を満たす大会で、外れる枠は常に「受付開始より後かつ締切に届く前に終わる窓」です。`now` が決めるのは外れる時刻だけで、それは `arePhasesOver()` と同じです。この等価性は、旧来の実装を残した `packages/shared/src/testing/legacy-general-phase.ts` を使い、`legacy-general-phase.test.ts`(判定)と `apps/backend/src/lib/regulations-backfill.test.ts`(SQL)で確かめています。
+- `0042` のバックフィルは、旧来の `isGeneralPhase()` で実際に枠が外れていた行だけを `true` にしました。旧来の推定は `now` を引数に取りますが、結果が真になるのは「締切(60 秒の許容幅あり)に届く窓があり、そのすべてに、受付開始より後かつ締切に届く前に終わった別の窓が先行する」という時刻によらない条件を満たす大会で、外れる枠は常に「受付開始より後かつ締切に届く前に終わる窓」です。`now` が決めるのは外れる時刻だけで、それは `arePhasesOver()` と同じです。この等価性を確かめていたテスト専用の旧実装(`packages/shared/src/testing/legacy-general-phase.ts`)と比較テストは、移行が済んだので #262 で消しました。
+- `0059`(#262)は、旧来の大会が一般枠に置いていた優先期間(優先枠の終了から締切まで)を null にしました。`0042` から `0059` までの Worker は、「設定した枠のどれかが終わった後に始まった、設定の無い優先期間」を `arePhasesOver()` の後は制限から除く特例(`followsClosingPhase()`)を持っていて、旧来の一般枠の期間はこれで制限にならずに済んでいました。#262 でこの特例を消したので、残っている期間は書いたとおりの制限になります。
+  - `0059` が消すのは、適用の時点で「消してもこの先の受付条件が変わらない」と言える期間だけです。特例の対象で、かつ「もう終わっている」か「設定した枠がすべて終わり、どの優先期間も始まっている」期間です。まだ始まっていない期間は消しません。`arePhasesOver()` は「どの優先期間も始まった」を条件に含むので、消すと設定した枠が外れる時刻が早まるためです。
+  - 消さなかった期間は、開いている間、その枠を選ばないとエントリーできない制限になり、優先エントリーの案内にも出ます。該当する行は [`supabase-deployment.md`](./supabase-deployment.md) 5.3 の SQL で確かめます。
+  - 前後で判定が変わらないことは、`apps/backend/src/lib/regulations-backfill.test.ts` が `0059` の文をそのまま実行し、5456 通りの大会について、適用後に判定が変わり得る全時点で確かめています(特例を持つ Worker は全大会で前後一致、特例を消した Worker は特例の対象の期間が残らなかった大会で一致)。
 - `priority_starts_at` / `priority_ends_at` は**両方揃っているときだけ**優先期間として扱われます(片方だけ設定されている行は優先期間なしと同じ扱い)。
 - `check (regulations_priority_window_complete)`(`0014`): 「両方 null」か「両方非 null かつ開始 < 終了」だけを許します。制約追加は既存行も検証するため、`0014` では制約を張る前に不完全な行(片方だけ / 逆順)を両方 null に正規化しています(`regulationSelectionRefusal()` は元々それらを「優先期間なし」として扱っていたので、挙動は変わりません)。片方だけ設定された行を `regulationSelectionRefusal()` が「優先期間なし」として扱ってしまうため、そもそも作らせません。Zod の `RegulationUpsertSchema` にも同じ規則がありますが、SQL を直接叩く運用が残るので DB 側にも持たせています。
 - `index (tournament_id, display_order)`(`0014`): `unique (id, tournament_id)` は先頭列が `id` なので `where tournament_id = ?` には使えません。エントリーフォームの表示のたびに走るクエリなので別途張っています。
@@ -178,17 +180,17 @@ flowchart TB
 | カラム | 型 | 制約 | 説明 |
 | --- | --- | --- | --- |
 | `id` | uuid | PK | |
-| `region_id` | uuid | not null, FK → `regions.id` | 所属地域。確認済みの参加者は、次のエントリーで `claim_participant_region()`(`0040`)が移せる場合に移す |
+| `region_id` | uuid | nullable, FK → `regions.id` | **廃止予定(#309)。** `0043` 以降は判定に使わず、`0056` で nullable にして Worker が読み書きするのをやめた。`0056` より後に作られた行は `null`、それより前の行には当時の値が残る。列・外部キー・インデックス `participants_region_id_idx` は、古い Worker がいなくなった後の #309 の 2 段階目のマイグレーションで削除する |
 | `email` | text | not null, **unique(全体)**, check `email = lower(email)` | ログイン ID。小文字で保存(#133) |
 | `password_hash` | text | not null | PBKDF2-SHA256 ハッシュ。`pbkdf2-sha256$<反復回数>$<16バイトのソルトの hex>$<32バイトのハッシュの hex>` の形式(現行 10 万回)。`$` を含まない `{ソルト}:{ハッシュ}` は旧形式(10 万回)として読み、次のログインで新形式に書き換わります |
 | `password_changed_at` | timestamptz | not null, default `now()` | パスワードが最後に変わった時刻(`0011` で追加)。セッション失効の判定に使います |
 | `email_verified_at` | timestamptz | nullable | アドレスの持ち主に確かめられた時刻(`0034` で追加、#189)。最初にエントリーを確認メールのリンクで確定した時刻で、null の間は「未確認」 |
 | `created_at` | timestamptz | not null, default `now()` | |
 
-- `email` は地域ごとではなく**システム全体で一意**です。そのため、別の地域の大会に参加している参加者は、ほかの地域の大会にエントリーできません(地域が移る条件は `claim_participant_region()` を参照)。未ログインのエントリーでは、その旨をそのアドレスへメールで伝え(応答は他の場合と同じ `202`。#117)、ログイン中のエントリーでは 409(`already registered in another region`)を返します。この制限は**確認済みのアカウントにだけ**かかります(下記)。
+- `email` は地域ごとではなく**システム全体で一意**です。そのため、別の地域の大会に参加している参加者は、ほかの地域の大会にエントリーできません(正確には、同じ問題セットの別の地域の大会に枠を押さえている間です。条件は `check_entry_seat()` を参照)。未ログインのエントリーでは、その旨をそのアドレスへメールで伝え(応答は他の場合と同じ `202`。#117)、ログイン中のエントリーでは 409(`already registered in another region`)を返します。この制限は**確認済みのアカウントにだけ**かかります(下記)。
 - 参加者行は匿名エントリーの時点で(確認メールのリンクが踏まれる前に)作られるため、`email_verified_at` で**確認済みかどうか**を区別します(#189)。確認済みになるのは `confirm_entry_by_token()` でエントリーを確定したときだけで、パスワード再設定では確認済みになりません(再設定は地域を変えないため)。未確認のアカウントは:
   - ログインできません(資格情報の誤りと同じ 401)。発行済みのセッションも `requireParticipant()` が拒否します。
-  - 次の匿名エントリーで、パスワードと地域が今のものと同じでなければ**上書き**されます(`take_over_unverified_participant()`)。地域の制限やパスワード照合で断られることはありません。
+  - 次の匿名エントリーで、パスワードが今のものと同じでなければ**上書き**されます(`take_over_unverified_participant()`)。地域の制限やパスワード照合で断られることはありません。
   - `0034` は、確定したことのあるエントリー(`entries.email_verified_at` が null でない行)を持つ参加者を、その最も早い時刻で確認済みに埋め戻します。それ以外の参加者は適用時点で未確認になり、ログインできなくなります(確定待ちのエントリーのリンクを踏むか、エントリーし直せば戻れます)。
 - `email` は**小文字で保存します**(#133、`0025`)。メールアドレスは実運用上大文字小文字を区別しないのに、Postgres の `text` の比較・一意制約は区別するため、`Foo@example.com` と `foo@example.com` が別の参加者になり、既存参加者のパスワード確認や地域重複・二重エントリーの検査を素通りしていました。入力は `packages/shared` の `emailAddressSchema()` が小文字にし、check 制約 `participants_email_lowercase` が小文字以外の書き込みを拒否します(この制約があるので、既存の unique 制約がそのまま大文字小文字を区別しない一意性になります)。
   - `0025` は、大文字小文字違いの行が既にあると**衝突しているアドレスを並べて失敗します**。どちらの行を残すかは機械的に決められないためで、適用前に `select lower(email), array_agg(id) from participants group by 1 having count(*) > 1` で洗い出し、残す行を決めて、もう一方の `entries.participant_id`(と `password_reset_tokens.participant_id`)を残す行に付け替えてから削除してください。同じ大会に両方のエントリーがある場合は `unique (participant_id, tournament_id)` に当たるので、片方をキャンセル済みにするか削除します。`staff_accounts` も同様です(参照しているのは `staff_password_reset_tokens` だけで、これは `on delete cascade`)。
@@ -255,7 +257,7 @@ flowchart TB
 - `foreign key (entry_id, tournament_id) references entries (id, tournament_id) on delete cascade`
 - `foreign key (regulation_id, tournament_id) references regulations (id, tournament_id)`
 - 上の2本が `tournament_id` を**共有している**ことが要点です。「この行の大会 = エントリーの大会」かつ「この行の大会 = レギュレーションの大会」が同時に成り立つので、**あるエントリーが別の大会のレギュレーションを参照することは DB レベルで不可能**なまま(移行前の `entries` の複合 FK と同じ保証)。片方だけでは、もう一方とずれた行を止められません。
-- `on delete cascade` なので、エントリーを消せば選択も一緒に消えます。`lib/entry-submission.ts` のロールバック(`rollbackEntry()`、確認メール送信に失敗したときなど)がこれに乗っています。
+- `on delete cascade` なので、エントリーを消せば選択も一緒に消えます。`lib/entry-write.ts` のロールバック(`rollbackEntry()`、確認メール送信に失敗したときなど)がこれに乗っています。
 - `entry_regulations_regulation_id_idx`(`0018`): 主キーの先頭列は `entry_id` なので、`sync_regulations()` の「まだ参照されているレギュレーションか」判定と `regulations` 側 FK の参照チェックのために別途張っています。
 - **「1エントリーにつき最低1件」は DB では保証されていません**。旧 `entries.regulation_id` は `not null` だったので DB が担保していましたが、中間テーブルでは0行を止められません。この規則は `EntryInputSchema.regulationIds` の `min(1)` と `regulationSelectionRefusal()`(空集合を拒否)がアプリ側で担保しています。
 
@@ -264,13 +266,14 @@ flowchart TB
 | カラム | 型 | 制約 | 説明 |
 | --- | --- | --- | --- |
 | `id` | uuid | PK | |
-| `entry_id` | uuid | not null, FK → `entries.id` | |
+| `entry_id` | uuid | not null, FK → `entries.id`(on delete cascade、`0058`) | |
 | `token_hash` | text | not null, unique | 生トークンの SHA-256(hex) |
 | `expires_at` | timestamptz | not null | 有効期限(発行から24時間) |
 | `used_at` | timestamptz | nullable | 使用済み時刻。非 null なら再利用不可 |
 
 - **生トークンは DB に保存しません。** `apps/backend/src/lib/token.ts` が 32 バイトの乱数を hex 化したものをメールに載せ、DB には SHA-256 ハッシュだけを保存します。検証時も受け取ったトークンをハッシュ化して引き当てます。
 - `used_at` を立てることで使い回しを防ぎます(ワンタイム)。
+- エントリーを消せばトークンも一緒に消えます(`0058`、#313)。エントリーを消すのは `take_over_unverified_participant()`、`reset_tournament_entries()`、`rollbackEntry()`(新しく入れた行の巻き戻し)です。エントリーを残す経路(キャンセル、失効、再エントリー、再エントリーの巻き戻し)は、これまでどおりトークンを自分で使用済みにするか消します。
 - `cancel_own_entry()` はキャンセル時に未使用トークンを `used_at = now()` で**焼き捨て**ます。これがないと、キャンセル後にメールボックスに残っている確認リンクを踏むことでキャンセル済みエントリーが復活してしまいます。
 
 ### password_reset_tokens — パスワード再設定トークン
@@ -406,19 +409,18 @@ Supabase 経由の複数クエリはそれぞれ別トランザクションに�
 
 | 関数 | 定義ファイル | 呼び出し元 | 役割 |
 | --- | --- | --- | --- |
-| `sync_form_field_defs(uuid, jsonb)` | `0002` | `lib/form-definitions.ts` | 大会のフォーム項目定義を全削除+一括挿入で置き換える |
-| `confirm_entry_by_token(text)` | `0003` → `0008` → `0034` → `0047` → `0051` で再定義 | `lib/entry-confirmation.ts` | 確認トークンでエントリーを確定 / キャンセル待ちに載せる |
-| `promote_waitlisted_entries(uuid)` | `0037`(`promote_next_waitlisted_entry()` を置き換え) | `lib/waitlist.ts` | 空いた席の数だけキャンセル待ちを繰り上げ、残りの順位を振り直す |
-| `cancel_own_entry(uuid, uuid)` | `0006` | `lib/own-entries.ts` | 参加者自身のエントリーをキャンセルする |
+| `sync_form_field_defs(uuid, jsonb)` | `0002`(`0058` で再定義) | `lib/form-definitions.ts` | 大会のフォーム項目定義を全削除+一括挿入で置き換える |
+| `confirm_entry_by_token(text)` | `0003` → `0008` → `0034` → `0047` → `0051` → `0058` で再定義 | `lib/entry-confirmation.ts` | 確認トークンでエントリーを確定 / キャンセル待ちに載せる |
+| `promote_waitlisted_entries(uuid)` | `0037`(`promote_next_waitlisted_entry()` を置き換え。`0058` で再定義) | `lib/waitlist.ts` | 空いた席の数だけキャンセル待ちを繰り上げ、残りの順位を振り直す |
+| `cancel_own_entry(uuid, uuid)` | `0006`(`0058` で再定義) | `lib/own-entries.ts` | 参加者自身のエントリーをキャンセルする |
 | `reset_participant_password(text, text)` | `0009` → `0010` で再定義 | `lib/password-reset.ts` | 再設定トークンを消費してパスワードを更新し、残りのトークンを焼き捨てる |
-| `take_over_unverified_participant(uuid, text, uuid)` | `0034` | `lib/entry-submission.ts` | 未確認の参加者アカウントのパスワードと地域を上書きし、それまでのエントリーを削除する |
-| `claim_participant_region(uuid, uuid)` | `0040` | (旧 Worker のみ) | 地域だけを見る旧版。デプロイ中の古い Worker のために残しており、次のマイグレーションで削除する |
-| `claim_participant_region_for_tournament(uuid, uuid)` | `0043` | `lib/entry-submission.ts` | 確認済みの参加者の地域を、同じ問題セットの別の地域に押さえるエントリーが無ければエントリーする大会の地域に移す |
-| `participant_holds_conflicting_region(uuid, uuid)` | `0043`(`0046`・`0052` で再定義) | `lib/entry-submission.ts`、`check_entry_seat()` | 参加者が、その大会とは別の地域で同じ問題セットの大会の枠を押さえているか(ロックは取らない) |
-| `reenter_cancelled_entry(uuid, uuid, text, text, text, text, jsonb)` | `0041`(`0052` で再定義) | `lib/entry-submission.ts` | 参加者行をロックしてから、キャンセル済みのエントリー行を再エントリーとして上書きする |
-| `reset_tournament_entries(uuid, boolean)` | `0038` | `routes/tournaments.ts` | 大会のエントリーを全件削除し、指定があれば他の大会にエントリーが残っていない参加者アカウントも削除する |
+| `take_over_unverified_participant(uuid, text, uuid)` | `0034`(`0056` で再定義。現在の本体は `0058`) | `lib/entry-submission.ts` | 未確認の参加者アカウントのパスワードを上書きし、それまでのエントリーを削除する。3 つ目の引数 `p_region_id` は古い Worker のために受け取るだけで使わない(既定値 `null`。#309 の 2 段階目で引数ごと削除する) |
+| `claim_participant_region_for_tournament(uuid, uuid)` | `0043` | (旧 Worker のみ) | 確認済みの参加者の地域を、同じ問題セットの別の地域に押さえるエントリーが無ければエントリーする大会の地域に移す。#308 で Worker から呼ばなくなった。デプロイ中の古い Worker のために残しており、`participants.region_id` の列と合わせて #309 の 2 段階目で削除する |
+| `participant_holds_conflicting_region(uuid, uuid)` | `0043`(`0046`・`0052` で再定義) | `check_entry_seat()` | 参加者が、その大会とは別の地域で同じ問題セットの大会の枠を押さえているか(ロックは取らない) |
+| `reenter_cancelled_entry(uuid, uuid, text, text, text, text, jsonb)` | `0041`(`0052`・`0057` で再定義) | `lib/entry-write.ts` | 参加者行をロックしてから、キャンセル済みのエントリー行を再エントリーとして上書きする。`cancelled` の行を戻せるのはこの関数だけ(`0057`) |
+| `reset_tournament_entries(uuid, boolean)` | `0038`(`0058` で再定義) | `routes/tournaments.ts` | 大会のエントリーを全件削除し、指定があれば他の大会にエントリーが残っていない参加者アカウントも削除する |
 | `tournament_entry_summary()` | `0013` | `routes/staff-dashboard.ts` | 全大会のエントリー件数をステータス別に集計する(読み取り専用) |
-| `sync_regulations(uuid, jsonb)` | `0014`(`0018`・`0042` で再定義) | `lib/regulations.ts` | 大会のレギュレーションを差分同期する(update / insert / 参照が無ければ delete) |
+| `sync_regulations(uuid, jsonb)` | `0014`(`0018`・`0042`・`0058` で再定義) | `lib/regulations.ts` | 大会のレギュレーションを差分同期する(update / insert / 参照が無ければ delete) |
 | `record_mail_job_progress(uuid, integer, integer)` | `0019` | `lib/mail-jobs.ts` | 一斉メール 1 バッチ分の結果をジョブの件数に加算する |
 | `custom_field_values_length(jsonb)` | `0021` | `entries_text_lengths` check 制約 | 追加項目の回答の合計文字数を数える(`language sql` / `immutable`) |
 
@@ -428,23 +430,27 @@ Supabase 経由の複数クエリはそれぞれ別トランザクションに�
 
 | 経路 | ロック順 |
 | --- | --- |
-| エントリーの INSERT | 参加者行(`check_entry_seat()`)→ 大会行(`check_entry_seat()` と外部キー検査の `for key share`) |
+| エントリーの INSERT | 参加者行(`check_entry_seat()`)→ 大会行(`check_entry_seat()` と外部キー検査の `for key share`。下の関数の大会行のロックは待たない) |
 | `reenter_cancelled_entry()` | 参加者行 → トークン行 → `entries` 行 → 大会行(`check_entry_seat()` の `for key share`、`0050`) |
 | `confirm_entry_by_token()` | 参加者行 → トークン行 → 大会行 → `entries` 行 |
-| `take_over_unverified_participant()` | 参加者行 → トークン行 → `entries` 行(削除) |
+| `take_over_unverified_participant()` | 参加者行 → トークン行 → `entries` 行(削除。トークンは cascade で消える) |
 | `cancel_own_entry()` / `lapse_expired_pending_entries()` | トークン行 → 大会行 → `entries` 行 |
 | `promote_waitlisted_entries()` | 大会行 → `entries` 行 |
-| `reset_tournament_entries()` | 大会行 → `entries` 行 → 参加者行(参加者も消すとき) |
+| `reset_tournament_entries()` | 大会行 → `entries` 行(削除)→ トークン行(cascade)→ 参加者行(参加者も消すとき) |
+
+- 大会行を取る関数(`confirm_entry_by_token()` / `cancel_own_entry()` / `lapse_expired_pending_entries()` / `promote_waitlisted_entries()` / `reset_tournament_entries()` と、`sync_form_field_defs()` / `sync_regulations()`)は、どれも `for no key update` で取ります(`0058`、#313)。どの関数も大会行のキー列(`id`、`unique (region_id, type)` の列)を書き換えないためです。`for no key update` どうしは衝突するので、関数どうしと、大会行の UPDATE(定員・受付期間の変更、`reorder_tournaments()`)とは今までどおり直列化されます。衝突しないのは外部キー検査の `for key share` だけで、これらの関数が動いている間も、同じ大会への新しいエントリーの INSERT や再エントリーは待たされません。新しいエントリーは `pending_verification` で入り、定員にも順位にも数えられないので、待たせる必要がありません。エントリーの書き込みが大会行で待つのは、大会の地域・種別の変更(`0050`。キー列を変えるので `for update`)と大会の削除だけです。
 
 - 参加者行を取る経路は、どれも**最初に**取ります。強さは `for no key update` で揃えているので、同じ参加者の書き込みはここで直列化され、外部キー検査の `for key share` とは衝突しません。例外は `reset_participant_password()` と `reset_tournament_entries()` の `for update` です。前者は `entries` に書きません。
+- 再エントリーの順は、呼び出し側の規律ではなくスキーマが守ります(`0057`、#261)。`cancelled` の行を `cancelled` 以外にする UPDATE は `reenter_cancelled_entry()` からのものだけが通り、テーブルへの直接の UPDATE は `check_entry_seat()` が `P0012` で断ります。直接の UPDATE は `entries` 行を先に取るので、通すと「`entries` 行 → 参加者行」になり、`take_over_unverified_participant()` とデッドロックするためです。
 - `cancel_own_entry()` / `lapse_expired_pending_entries()` / `promote_waitlisted_entries()` は参加者行を取りません。大会行を持ったまま、既に枠を持つ行のステータスを変えるので、そこで参加者行を取ると、参加者行を持って大会行を待つ INSERT や確定と逆順になります。`check_entry_seat()` が枠を取る書き込みしか検査しないのはこのためです。
-- `reset_tournament_entries()` だけが上の順に反します。確定や上書きとの逆順は `0038` からのものですが、再エントリーとの逆順は `0041` で新しく生じました(以前の直接の UPDATE は `entries` 行 → 参加者行で、リセットと同じ順でした)。リセットは受付期間外にしか動かず(`P0007`)、エントリーの INSERT と再エントリーは受付期間内にしか始まらないので、重なるのは受付終了の瞬間の行き違いに限られます。起きると `40P01` で片方が中断され、再エントリーは 500 に、リセットは全体が巻き戻ります。どちらもやり直せて、データは壊れません。
+- `take_over_unverified_participant()` は、エントリーを消せばトークンも cascade で消えますが(`0058`)、トークン行を先に `for update` で取るのをやめていません。`cancel_own_entry()` / `lapse_expired_pending_entries()` が「トークン行 → `entries` 行」の順なので、cascade だけに任せると「`entries` 行 → トークン行」の逆順になるためです。
+- `reset_tournament_entries()` だけが上の順に反します(大会行を持ってからトークン行を取る点も、確定・キャンセル・失効の「トークン行 → 大会行」と逆です。`0038` からのもので、`0058` でも変えていません)。確定や上書きとの逆順は `0038` からのものですが、再エントリーとの逆順は `0041` で新しく生じました(以前の直接の UPDATE は `entries` 行 → 参加者行で、リセットと同じ順でした)。リセットは受付期間外にしか動かず(`P0007`)、エントリーの INSERT と再エントリーは受付期間内にしか始まらないので、重なるのは受付終了の瞬間の行き違いに限られます。起きると `40P01` で片方が中断され、再エントリーは 500 に、リセットは全体が巻き戻ります。どちらもやり直せて、データは壊れません。
 
 ### sync_form_field_defs(p_tournament_id, p_rows)
 
 指定大会の `form_field_defs` を、渡された JSON 配列の内容で丸ごと置き換えます。
 
-- 大会行を `for update` でロックしてから delete → insert するため、(1) 挿入に失敗しても削除だけが残ることがなく、(2) 同一大会への同時アップロードが直列化され、2つの定義がマージされた中途半端な状態になりません。
+- 大会行を `for no key update`(`0058`)でロックしてから delete → insert するため、(1) 挿入に失敗しても削除だけが残ることがなく、(2) 同一大会への同時アップロードが直列化され、2つの定義がマージされた中途半端な状態になりません。
 - 大会が存在しない場合は SQLSTATE `P0002` を raise します。TypeScript 側はこれを `TournamentNotFoundError` に変換し、API は 404 を返します。
 
 ### sync_regulations(p_tournament_id, p_regulations)
@@ -453,13 +459,13 @@ Supabase 経由の複数クエリはそれぞれ別トランザクションに�
 
 処理順:
 
-1. 大会行を `for update` でロック(存在しなければ SQLSTATE `P0002`)。同一大会への同時保存を直列化します。
+1. 大会行を `for no key update` でロック(`0058`。存在しなければ SQLSTATE `P0002`)。同一大会への同時保存を直列化します。
 2. `id` 付き要素のうち、**この大会のレギュレーションでない** id を洗い出して SQLSTATE `P0003`(`detail` に id 一覧)。これが無いと、よその大会の行を `on conflict (id) do update` で書き換えてしまいます。
 3. `id` 付きは update、`id` 無しは insert(`display_order` は配列の添字)。要素に `closesWithPriority` が無ければ、既存の行は今の値を保ち、新しい行は `false` になります(古い Worker・開いたままの古い画面・シートの空欄がこの形で届くため。`0042`)。優先期間が無い行は `false` にします。保存後の行がすべて `true` なら SQLSTATE `P0009` を raise します。優先期間が終わると選べる枠が無くなり、受付中なのに誰もエントリーできなくなるためです。省略した値は今の値を保つので、入力ではなく保存後の値で判定します(`0042`)。
 4. 配列から消えた行のうち `entries` から参照されているものがあれば SQLSTATE `P0004`(`detail` にラベル一覧)を raise してロールバック。
 5. 残った「消えた行」を delete。
 
-エントリーの新規作成が 4 の検査をすり抜けることはありません。`entries.tournament_id` の外部キーにより、エントリーの insert は 1 でロックした大会行に対して `for key share` を取ります。これは `for update` と競合するため、保存中はエントリー作成が待たされ(逆に保存側が待たされ)、4 と 5 は必ず同じ状態を見ます。
+エントリーの作成は、1 のロックでは直列化されません。4 の検査が見る `entry_regulations` の insert は大会行に触れない別のトランザクションで(`0018`)、`0058` 以降は `entries` の insert も 1 のロックを待ちません。それでも、消されたレギュレーションを参照するエントリーは残りません。4 と 5 の間に参照がコミットされれば 5 の delete が外部キー違反(23503)になり、TypeScript 側が「使用中」として扱います。5 の後に来た `entry_regulations` の insert は 23503 で失敗し、エントリーごと巻き戻されます。
 
 TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(404)、`P0003` → `UnknownRegulationError`(400)、`P0004` → `RegulationInUseError`(409)、`P0009` → `NoLastingRegulationError`(400)に変換します。スタッフ画面がそのまま表示するので、id / ラベルの一覧はメッセージ本体ではなく例外の `detail` に載せ、日本語の文面は TypeScript 側で組み立てています。
 
@@ -471,7 +477,7 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 
 1. ロックなしでトークンからエントリーの参加者を引き、参加者行を `for no key update` でロック(`0034` で追加)。トークンが見つからなければ SQLSTATE `P0003` を raise。
 2. トークン行を `for update of evt` でロックしつつ取得。未知 / 使用済み / 期限切れなら SQLSTATE `P0003` を raise。
-3. 大会行を `for update` でロック(`capacity` も同時に取得)。
+3. 大会行を `for no key update` でロック(`capacity` も同時に取得。`0058` で `for update` から変更。確定・繰り上げ・キャンセルどうしは今までどおり直列化され、同じ大会への新しいエントリーの INSERT は待たされません)。
 4. **ロック取得後に**エントリーの `status` を読み直し、`pending_verification` でなければ `P0003` を raise(`0008` で追加)。
 5. `confirmed` 件数・`waitlisted` 件数・キャンセル待ちの最大の順位を数え、キャンセル待ちが 1 件でもあるか `capacity` に空きがなければ `waitlisted`(順位 = 最大の順位 + 1。`0047`、`0051`)、それ以外は `confirmed`。
 6. エントリーと トークン(`used_at`)を更新し、参加者の `email_verified_at` が null なら打刻する(`0034` で追加、#189)。
@@ -484,7 +490,7 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 
 空いた席の数だけキャンセル待ちを繰り上げます(`0037`、#223)。確定済みエントリーのキャンセル後(`cancelOwnEntry()`)、大会の編集で `capacity` を送ったとき(`PATCH /api/tournaments/:id`)、大会一覧からの一括登録の上書きの後に、`lib/waitlist.ts` の `promoteWaitlistedEntries()` から呼ばれます。返り値は繰り上げた `(entry_id, participant_email)` を元のキャンセル待ちの順に並べたもので、呼び出し側が通知メールを送ります(5 件ずつ並行。送れなかった件数を数えて返す)。
 
-- 大会行を `for update` でロックしてから確定数を数え、空き(定員 − 確定数)の件数だけ `waitlist_position` の小さい順に `confirmed` にします。定員が null なら全件を繰り上げます。空きが 0 以下なら何もしません(キュー・順位とも触らない)
+- 大会行を `for no key update` でロックしてから確定数を数え、空き(定員 − 確定数)の件数だけ `waitlist_position` の小さい順に `confirmed` にします。定員が null なら全件を繰り上げます。空きが 0 以下なら何もしません(キュー・順位とも触らない)
 - ロックを取ってから確定数を読むのが要点です。`cancelOwnEntry()` はキャンセルをコミットしてからこの関数を呼ぶため、その隙間に `pending_verification` のエントリーが空席へ確定し得ます。ロック後に数えるので、同じ席を二重に配りません(`0007` で `promote_next_waitlisted_entry()` に入れた再チェックと同じ考え方)
 - 1 件ずつではなく空席の数だけ繰り上げるので、以前の繰り上げが失敗して空席が残っていても、次のキャンセルや定員の保存で回収されます
 - 繰り上げた後、残りのキャンセル待ちの `waitlist_position` を 1 から振り直します(前述の `waitlist_position` の項)
@@ -494,11 +500,10 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 
 大会の参加者データをリセットします(`0038`)。統括スタッフ専用の `POST /api/tournaments/:id/reset` から呼ばれます。大会・レギュレーション・フォーム定義・`mail_jobs` は残し、エントリーだけを空にします。返り値は `(deleted_entry_count, deleted_participant_count, kept_participant_count)` の 1 行で、大会が無ければ 0 行です。
 
-- 大会行を `for update` でロックしてから消します。確定(`confirm_entry_by_token()`)・繰り上げ(`promote_waitlisted_entries()`)と同じロックなので、それらと行き違いません
+- 大会行を `for no key update` でロックしてから消します(`0058`)。確定(`confirm_entry_by_token()`)・繰り上げ(`promote_waitlisted_entries()`)と同じロックなので、それらと行き違いません
 - ロックの後で、エントリー期間中(`entry_opens_at` ≦ `now()` ≦ `entry_closes_at`)なら何も消さずに `P0007` を上げます
-- 続いて大会のエントリー行も `for update` でロックします。確認メールの再送・リマインドは大会のロックを取らずに `email_verification_tokens` を足すため、このロックが無いと、トークン削除とエントリー削除の間に入ったトークンのせいでエントリー削除が外部キー違反になり、リセット全体が失敗します。ロック後は、再送側の insert が待たされて失敗します
-- その大会の `email_verification_tokens` を先に消し(`entries` を no action で参照)、続いて `entries` を全件(キャンセル済みも含む)消します。`entry_regulations` は cascade で消えます
-- `p_delete_participants` が true なら、消したエントリーの参加者のうち**他の大会にエントリーが残っていない人だけ**を、`password_reset_tokens` ごと削除します。重複エントリーを認める地域でもう一方の大会にもエントリーしている人のアカウントを消すと、その大会を壊すためです。残した人数が `kept_participant_count` です(削除の後に残っている候補の行を数える)
+- その大会の `entries` を全件(キャンセル済みも含む)消します。`email_verification_tokens` と `entry_regulations` は cascade で消えます(`0058`、`0018`)。`0058` より前はトークンを先に手で消し、その間に確認メールの再送・リマインドがトークンを足さないよう、エントリー行を `for update` で取っていました。cascade ではその隙間がありません。トークンの insert は参照先のエントリー行に key share ロックを取るので、先に来た insert は削除を待たせてトークンごと消え、後から来た insert は待たされて外部キー違反で失敗します(失敗するのは再送の側)
+- `p_delete_participants` が true なら、消したエントリー(削除の `returning` から取ります)の参加者のうち**他の大会にエントリーが残っていない人だけ**を、`password_reset_tokens` ごと削除します。重複エントリーを認める地域でもう一方の大会にもエントリーしている人のアカウントを消すと、その大会を壊すためです。残した人数が `kept_participant_count` です(削除の後に残っている候補の行を数える)
 - 参加者を消す前に候補の `participants` 行を `for update` でロックします。エントリーの insert は参照先の参加者行に key share ロックを取るので、同時に別の大会へ入ったエントリーはこのロックの後の検査で見え、外部キー違反で全体が失敗することはありません
 
 ### cancel_own_entry(p_entry_id, p_participant_id)
@@ -524,13 +529,15 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 
 ### take_over_unverified_participant(p_participant_id, p_password_hash, p_region_id)
 
-未確認の参加者アカウントを、新しい匿名エントリーの送信者のものとして作り直します(`0034`、#189)。上書きしたら `true`、確認済みなら何もせず `false` を返します(呼び出し側はパスワードを照合する通常の経路に進みます)。
+`p_region_id` は使いません(`0056`、#309)。`0056` より前の Worker が付けて呼ぶので、既定値 `null` の引数として残してあり、今の Worker は付けずに呼びます。どちらの呼び方も同じ関数に解決されます。引数は #309 の 2 段階目で削除します。
 
-1. 参加者行を、`email_verified_at` が null で確定済みのエントリー(`entries.email_verified_at` が null でない行)も持たない場合に限り `for no key update` でロック。該当しなければ `false`。ロック後に条件を評価するので、同時に走った `confirm_entry_by_token()` が先にコミットしていれば確認済みとして `false` になります。
-2. `password_hash` / `region_id` を上書きし、`password_changed_at` を進める(古いセッションを切る)。
-3. その参加者のエントリーの確認トークンを大会 id 順に `for update` でロックし(`lapse_expired_pending_entries()` と同じ順)、トークンとエントリーをすべて削除する(`entry_regulations` は `on delete cascade`)。
+未確認の参加者アカウントを、新しい匿名エントリーの送信者のものとして作り直します(`0034`、#189)。上書きしたら、それによって取り下げた確定待ち(`pending_verification`)のエントリーの大会 id の配列(`uuid[]`。無ければ空の配列)を返し、確認済みなら何もせず null を返します(呼び出し側はパスワードを照合する通常の経路に進みます)。配列は、取り下げた大会をメールで知らせるために使います(`lib/entry-takeover.ts`)。
 
-エントリーを取り消し扱いで残さずに削除するのは、確定待ちのリンクを踏むと上書き後のパスワードと地域で確認済みになってしまうこと、先の送信者が書いた氏名などが持ち主のマイページや別地域のスタッフ一覧に残ること、重複参加を許さない地域でもう一方の大会の枠を持ち続けることを避けるためです。どのエントリーも確定したことがない(定員にもキャンセル待ちの順位にも関わらない)ので、繰り上げ等は要りません。
+1. 参加者行を、`email_verified_at` が null で確定済みのエントリー(`entries.email_verified_at` が null でない行)も持たない場合に限り `for no key update` でロック。該当しなければ null。ロック後に条件を評価するので、同時に走った `confirm_entry_by_token()` が先にコミットしていれば確認済みとして null になります。
+2. `password_hash` を上書きし、`password_changed_at` を進める(古いセッションを切る)。
+3. その参加者のエントリーの確認トークンを大会 id 順に `for update` でロックし(`lapse_expired_pending_entries()` と同じ順)、その後で確定待ちのエントリーの大会 id を読んでから、エントリーをすべて削除する(トークンと `entry_regulations` は `on delete cascade`。`0058`、`0018`)。ロックの後に再送が足したトークンも一緒に消えます。
+
+エントリーを取り消し扱いで残さずに削除するのは、確定待ちのリンクを踏むと上書き後のパスワードで確認済みになってしまうこと、先の送信者が書いた氏名などが持ち主のマイページや別地域のスタッフ一覧に残ること、重複参加を許さない地域でもう一方の大会の枠を持ち続けることを避けるためです。どのエントリーも確定したことがない(定員にもキャンセル待ちの順位にも関わらない)ので、繰り上げ等は要りません。
 
 ### reenter_cancelled_entry(p_entry_id, p_participant_id, p_name, p_furigana, p_display_name, p_free_text, p_custom_field_values)
 
@@ -538,22 +545,25 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 
 1. 参加者行を `for no key update` でロックする。
 2. `p_entry_id` の行が `p_participant_id` のもので `cancelled` なら、その行の使用済みと期限切れのトークンを削除する。有効なトークンは残す。
-3. **別の文で**、同じ条件で、入力の値と `pending_verification` で行を上書きする。`waitlist_position` / `email_verified_at` / `confirmed_at` / `cancelled_at` は null に戻すので、新しく入れた行と同じ状態から始まります。
+3. **別の文で**、同じ条件で、入力の値と `pending_verification` で行を上書きする。`waitlist_position` / `email_verified_at` / `confirmed_at` / `cancelled_at` は null に戻すので、新しく入れた行と同じ状態から始まります。この UPDATE の前後で、トランザクションローカルの設定値 `app.reentering_entry_id` に対象のエントリー ID を入れて空に戻します(`0057`)。
 
 - 関数にしたのはロック順のためです。`entries` への直接の UPDATE は BEFORE ROW トリガが動く前に行をロックするので、トリガの中で参加者行を取ると「`entries` 行 → 参加者行」になり、`take_over_unverified_participant()` とデッドロックしました。先に参加者行を取れば、上書きとはそこで直列化されます。
+- `cancelled` の行を戻せるのはこの関数だけです(`0057`、#261)。`check_entry_seat()` は、設定値 `app.reentering_entry_id` が UPDATE される行の ID と一致するときだけ通し、それ以外は `P0012` で断ります。行の ID と突き合わせ、UPDATE の直後に空へ戻すので、通るのは引数の 1 行へのこの 1 文だけです。この設定値は `set_config()` を実行できれば誰でも書けますが、Worker は PostgREST 経由(`service_role`)でしか書かず、PostgREST からは `public` の関数しか呼べないので、テーブルへの UPDATE と同じトランザクションで立てる手段がありません。SQL を直接流せる接続(SQL Editor など)からは立てられますが、その接続はトリガを外すこともできます。セキュリティの境界ではなくコードの書き間違いに対するガードで、立てても地域と重複エントリーの検査(`P0008` / `P0005`)はそのまま行われます。
 - 待っている間に行が `cancelled` でなくなっていれば(同時の再エントリーが取った、上書きが消した)0 行を返します。`setof entries` を返すので、呼び出し側は INSERT と同じ `.select('id').single()` で受けられ、0 行は `PGRST116` として `concurrent submission` の 409 になります。
 - 地域と重複エントリーの検査は `check_entry_seat()` のままなので、`P0008` / `P0005` はそのまま呼び出し側に返ります。トークンの削除も同じトランザクションなので、断られた再エントリーは何も残しません。
 - トークンの削除とステータスの変更が一度に見えるので、新しいリンクを書くまでの間、行は「確定待ちでトークンが無い」状態になります。これが同じ参加者の同時の送信の `lapse_expired_pending_entries()` に、作成中で期限切れではないと伝えます。
-- 上書きする列を増やすときは、失敗時に元へ戻す `ExistingEntryRow` と `rollbackEntry()`(`lib/entry-submission.ts`)も同じ列に揃えます。
+- 上書きする列を増やすときは、失敗時に元へ戻す `ExistingEntryRow` と `rollbackEntry()`(`lib/entry-write.ts`)も同じ列に揃えます。揃え忘れは、メール送信に失敗した再エントリーのテスト(`entry-submission.test.ts`)が行全体を再エントリーの前と比べて検出します。`rollbackEntry()` は行を `cancelled` に戻す直接の UPDATE で、枠を取らないので `P0012` の対象になりません。
 
 ### claim_participant_region_for_tournament(p_participant_id, p_tournament_id)
 
-確認済みの参加者の `region_id` を、エントリーする大会の地域に移します(#236 の `0040` の `claim_participant_region()` を `0043` で大会単位にしたもの)。`enterTournament()` がエントリーを書く前に、期限切れの確定待ちを取り消してから `claimTournamentRegion()` の段階で呼びます。参加者行を `for no key update` でロックした後の別の文で、**エントリーする大会と問題セットが同じ別の地域の大会**に次のエントリーが無いことを確かめます(`participant_holds_conflicting_region()`)。
+**#308 以降、Worker からは呼びません。** 判定はトリガ `check_entry_seat()` が同じ `participant_holds_conflicting_region()` を参加者行のロックの下で呼んで行うので、書き込みの前にここで確かめるのはその繰り返しでした(この関数のロックは RPC の終わりで外れるので、書き込みまでの間を守ってもいませんでした)。デプロイ中の古い Worker が呼ぶので関数は残してあり、`participants.region_id` の列と合わせて #309 の 2 段階目で削除します。以下は関数そのものの説明で、地域を押さえるエントリーの条件はトリガの判定と同じです。
+
+確認済みの参加者の `region_id` を、エントリーする大会の地域に移します。`region_id` が `null` の参加者(`0056` より後に作られた行)では何も移さず、判定と戻り値だけが同じように返ります(#236 の `0040` の `claim_participant_region()` を `0043` で大会単位にしたもの。`0040` の関数は `0055` で削除)。参加者行を `for no key update` でロックした後の別の文で、**エントリーする大会と問題セットが同じ別の地域の大会**に次のエントリーが無いことを確かめます(`participant_holds_conflicting_region()`)。
 
 - `cancelled` 以外のエントリー
 - 大会の受付終了より後にキャンセルした、確定済みだったエントリー(`confirmed_at` が null でなく、`cancelled_at > entry_closes_at`)。`0052`(#287)より前は `email_verified_at` で見ていたため、キャンセル待ちのまま受付終了後に取り消した(一度も席を得なかった)エントリーも数えていました。`0052` より前に受付終了後に取り消された行は、確定済みだったかキャンセル待ちだったかを区別できないので、`email_verified_at` があれば確定済みだったものとして `confirmed_at` を埋めています(これまでと同じ判定)
 
-あれば何も変えずに `false` を返し、呼び出し側は `already registered in another region` で断ります。なければ地域を移して(もともとその地域なら何もせずに) `true` を返します。キャンセルには期限が無いので、後者を数えないと、大会に出た後でキャンセルして別の地域の大会にも出られてしまいます。
+あれば何も変えずに `false` を返します。なければ地域を移して(もともとその地域なら何もせずに) `true` を返します。キャンセルには期限が無いので、後者を数えないと、大会に出た後でキャンセルして別の地域の大会にも出られてしまいます。
 
 ### reset_participant_password(p_token_hash, p_password_hash)
 
@@ -624,16 +634,16 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 
 `entries` の before insert or update トリガ `entries_check_seat` の本体です(`0041`、#242。`0017` の `check_region_dual_entry()` と `0040` の `check_participant_region()` を統合)。`db.rpc()` からは呼び出しません。重複エントリーの判定はここだけにあり、TypeScript 側に事前チェックはありません(#200)。
 
-**枠を取る書き込みだけ**を検査します(INSERT と、`cancelled` の行を再利用する再エントリーの UPDATE)。既に枠を持つ行のステータス変更(`pending_verification` → `confirmed`、キャンセル待ちの繰り上げ、キャンセル)は枠を取ったときに検査済みで、しかも `cancel_own_entry()` などが大会行のロックを持ったまま実行するため、そこで参加者行を取るとデッドロックを招きます(上の「エントリーまわりのロック順」)。
+**枠を取る書き込みだけ**を検査します(INSERT と、`cancelled` の行を再利用する再エントリーの UPDATE)。再エントリーの UPDATE は `reenter_cancelled_entry()` からのものだけを通し、テーブルへの直接の UPDATE は、参加者行を取りに行く前に SQLSTATE `P0012`(`a cancelled entry is re-entered only through reenter_cancelled_entry()`)で断ります(`0057`、#261。見分け方は `reenter_cancelled_entry()` の項)。Worker にこの経路はないので、API は `P0012` を特定のエラーに対応付けず、起きれば 500 になります(`lib/pg-errors.ts` の `DIRECT_REENTRY_SQLSTATE`)。行を `cancelled` にする UPDATE と、`cancelled` のままの行への UPDATE は、これまでどおり検査なしで通ります。既に枠を持つ行のステータス変更(`pending_verification` → `confirmed`、キャンセル待ちの繰り上げ、キャンセル)は枠を取ったときに検査済みで、しかも `cancel_own_entry()` などが大会行のロックを持ったまま実行するため、そこで参加者行を取るとデッドロックを招きます(上の「エントリーまわりのロック順」)。
 
-参加者行を `for no key update` でロックしてから、次の順に検査します。地域行ではなく参加者行なのは、同じ地域の無関係な申し込みまで直列化しないためです。続けて大会行を `for key share` でロックしてから大会の地域を読みます(`0050`、#284)。大会の地域・種別を変える UPDATE は大会行を `for update` で取るので、未コミットの移動と同時に来たエントリーは移動のコミットを待ち、移った先の地域で検査されます(ロックしないと移動前の地域で検査を通り、そのまま移った先に入っていました)。
+参加者行を `for no key update` でロックしてから、次の順に検査します。地域行ではなく参加者行なのは、同じ地域の無関係な申し込みまで直列化しないためです。続けて大会行を `for key share` でロックしてから大会の地域を読みます(`0050`、#284)。このロックが待つのは大会の地域・種別の変更と大会の削除だけで、確定や繰り上げなどの関数が取る `for no key update`(`0058`)は待ちません。大会の地域・種別を変える UPDATE は大会行を `for update` で取るので、未コミットの移動と同時に来たエントリーは移動のコミットを待ち、移った先の地域で検査されます(ロックしないと移動前の地域で検査を通り、そのまま移った先に入っていました)。
 
-1. **地域をまたいだ参加。** 同じ問題セットの別の地域の大会に枠を押さえるエントリーがあれば(`participant_holds_conflicting_region()`)SQLSTATE `P0008`(`participant belongs to another region`)。`0043` までは参加者の地域(`participants.region_id`)と大会の地域の一致を見ていましたが、問題セットが違えば複数の地域に参加できるようになったので、エントリーそのものを見ます。`claim_participant_region_for_tournament()` の確認からエントリーの書き込みまでの間に、別の送信が別の地域の枠を取った場合の裏付けです。参加者行で直列化されるので、どちらが先でも後の側が先のエントリーを見て断ります。`enterTournament()` は `already registered in another region` の 409 にします(実際に枠があるので、やり直しを促す `concurrent submission` にはしません)。
+1. **地域をまたいだ参加。** 同じ問題セットの別の地域の大会に枠を押さえるエントリーがあれば(`participant_holds_conflicting_region()`)SQLSTATE `P0008`(`participant belongs to another region`)。`0043` までは参加者の地域(`participants.region_id`)と大会の地域の一致を見ていましたが、問題セットが違えば複数の地域に参加できるようになったので、エントリーそのものを見ます。この規則を判定するのはここだけで、アプリケーションは書き込みの前に確かめません(#308。以前は `claim_participant_region_for_tournament()` で先に確かめていましたが、このトリガの繰り返しでした)。参加者行で直列化されるので、別の地域への送信が同時に来ても、どちらが先でも後の側が先のエントリーを見て断ります。`enterTournament()` は `already registered in another region` の 409 にします(実際に枠があるので、やり直しを促す `concurrent submission` にはしません)。
 2. **重複エントリー。** `regions.allows_dual_entry` が `false` の地域で、同じ地域の別の大会に `cancelled` 以外のエントリーがあれば SQLSTATE `P0005`(`already entered another tournament in this region`)。アプリケーション側で「数える → 書く」と、地域の 2 大会への申し込みが同時に来たときに両方が 0 件を数えて両方とも通り、片方を取り消す経路も無いまま 2 枠を占有してしまいます。数えるのも書くのも参加者行のロックの下で行うので、この窓がありません。2 つ目のトランザクションは参加者行で待たされ、1 つ目のコミット後にその行を見て弾かれます。`enterTournament()` はこれを 409 `already entered another tournament in this region` に変換します(未認証の経路では案内メール `dual-entry` になります)。
 
 `P0005` と `P0008` は PostgREST では HTTP 500 として返り、Supabase の API ログにも 500 と記録されます。`enterTournament()` は SQLSTATE を見て 409 に変換するので、利用者への応答は変わりません。通常の拒否なので、API のエラー率を見るときはこの分を割り引きます。
 
-検査は `entries` への直接の UPDATE でも同じように動きます。マイグレーションは Worker のデプロイより先に走るので、`0041` の適用後もしばらくは、再エントリーを直接 UPDATE で書く古い Worker が動いているためです。
+`0041` から `0056` までは、`cancelled` の行を戻す直接の UPDATE も同じように検査して通していました。`0041` の適用後しばらくは、再エントリーを直接 UPDATE で書く古い Worker が動いていたためです。その Worker が消えたので、`0057` で断るようにしました。
 
 ### マイグレーションを修正するときの注意
 
@@ -685,7 +695,7 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 | `0019_mail_jobs.sql` | `mail_jobs` テーブル・`updated_at` トリガ・索引・`record_mail_job_progress()` |
 | `0020_staff_accounts_sessions_valid_from.sql` | `staff_accounts.sessions_valid_from` を追加し、再設定時に打刻(`0015` の `reset_staff_password()` を再定義) |
 | `0021_entry_text_length_limits.sql` | `custom_field_values_length()` と `entries` の長さの check 制約 `entries_text_lengths` |
-| `0022_missing_indexes.sql` | `email_verification_tokens (entry_id)`・`participants (region_id)`・`staff_accounts (region_id)` など、外部キーの子側で抜けていたインデックス |
+| `0022_missing_indexes.sql` | `email_verification_tokens (entry_id)`・`participants (region_id)`(#309 の 2 段階目で削除予定)・`staff_accounts (region_id)` など、外部キーの子側で抜けていたインデックス |
 | `0023_tournament_delete_cascade.sql` | 大会削除(#164)のため、`regulations`・`form_field_defs`・`mail_jobs` の `tournament_id` 外部キーを `on delete cascade` に張り直す(`entries` は no action のまま) |
 | `0024_tournament_default_name.sql` | `tournaments.name` を null 可にし、null を「既定名(地域名＋種別)を読み出し時に作る」とする(#164)。既定名と同じ名前・空文字の既存行は null に置き換える |
 | `0025_lowercase_emails.sql` | `participants.email` / `staff_accounts.email` を小文字に揃え、check 制約 `*_email_lowercase` を追加(#133)。大文字小文字違いの重複があれば失敗する |
@@ -707,3 +717,7 @@ TypeScript 側(`lib/regulations.ts`)は `P0002` → `TournamentNotFoundError`(40
 | `0044_question_set_normalized.sql` | 既存の `question_set` を書式文字の除去と NFKC 正規化で揃え、揃っていない値を `tournaments_question_set_format` で拒否する(#271) |
 | `0045_dual_entry_question_sets.sql` | 問題セットの比較 `same_question_set()` と、重複エントリーを認める地域で最強位と新人王に同じ問題セットを設定できないようにするトリガ 2 つ。既に矛盾している地域があれば適用を止める |
 | `0046_common_question_sets_per_type.sql` | `participant_holds_conflicting_region()` を `same_question_set()` で再定義し、共通問題(`null`)を最強位用と新人王用で別の問題セットとして比べる |
+| `0056_participants_region_id_nullable.sql` | `participants.region_id` の廃止の 1 段階目(#309)。列を nullable にし、`take_over_unverified_participant()` が `region_id` を書かないように再定義(`p_region_id` は既定値 `null` で残し、古い Worker の呼び出しも通す) |
+| `0057_refuse_direct_reentry_update.sql` | `cancelled` の行を戻す直接の UPDATE を `check_entry_seat()` が `P0012` で断り、`reenter_cancelled_entry()` からの UPDATE だけを通す(トランザクションローカルの設定値 `app.reentering_entry_id` で見分ける)。再エントリーのロック順をスキーマで保証する(#261) |
+| `0058_tournament_no_key_update_token_cascade.sql` | 大会行を取る 7 つの関数(確定・繰り上げ・キャンセル・失効・リセット・フォーム定義とレギュレーションの同期)のロックを `for update` から `for no key update` にして、同じ大会への新しいエントリーの INSERT を待たせないようにする。`email_verification_tokens.entry_id` の外部キーを `on delete cascade` にし、`reset_tournament_entries()` と `take_over_unverified_participant()` の手書きのトークン削除(と前者の `entries` 行のロック)を外す(#313) |
+| `0059_drop_legacy_general_phase_windows.sql` | 旧来の一般枠の優先期間(`外す` の枠が終わった後に始まった、`外す` の付かない優先期間)のうち、消してもこの先の受付条件が変わらないものを null にする。Worker の特例 `followsClosingPhase()` を消すための準備で、スキーマは変えない(#262) |

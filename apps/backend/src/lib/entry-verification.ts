@@ -1,7 +1,7 @@
 import {ENTRY_VERIFICATION_TOKEN_TTL_MS} from '@regional-quiz/shared';
 import type {Bindings} from '../types/env';
-import {createDbClient, type Tables} from './db';
-import type {InternalResult} from './errors';
+import {type DbClient, type Tables} from './db';
+import {UnexpectedFailure, unwrap} from './errors';
 import {createMailSender, type SendMailInput} from './mailer';
 import {fetchAllRows} from './paged-select';
 import {
@@ -31,6 +31,7 @@ import {tournamentDisplayName} from './tournaments';
  */
 export async function sendVerificationEmail(
   env: Bindings,
+  db: DbClient,
   entryId: string,
   email: string,
   tournamentName: string,
@@ -39,6 +40,7 @@ export async function sendVerificationEmail(
 ): Promise<void> {
   const {mail} = await issueVerificationMail(
     env,
+    db,
     entryId,
     email,
     tournamentName,
@@ -63,13 +65,13 @@ export interface IssuedVerificationMail {
  */
 async function issueVerificationMail(
   env: Bindings,
+  db: DbClient,
   entryId: string,
   email: string,
   tournamentName: string,
   capped: boolean,
   withdrawnTournaments?: readonly string[],
 ): Promise<IssuedVerificationMail> {
-  const db = createDbClient(env);
   const token = generateToken();
   const {data, error} = await db
     .from('email_verification_tokens')
@@ -130,17 +132,15 @@ async function issueVerificationMail(
  * @throws Error If the token could not be stored.
  */
 export async function holdForDeferredVerification(
-  env: Bindings,
+  db: DbClient,
   entryId: string,
 ): Promise<void> {
-  const {error} = await createDbClient(env)
-    .from('email_verification_tokens')
-    .insert({
-      entry_id: entryId,
-      // The hash of a token that is thrown away: no link names it.
-      token_hash: await hashToken(generateToken()),
-      expires_at: new Date().toISOString(),
-    });
+  const {error} = await db.from('email_verification_tokens').insert({
+    entry_id: entryId,
+    // The hash of a token that is thrown away: no link names it.
+    token_hash: await hashToken(generateToken()),
+    expires_at: new Date().toISOString(),
+  });
   if (error) {
     throw new Error(
       `failed to hold the entry for its deferred mail: ${error.message}`,
@@ -159,16 +159,13 @@ export async function holdForDeferredVerification(
  * @param tokenId The `email_verification_tokens` row to delete.
  */
 export async function discardVerificationToken(
-  env: Bindings,
+  db: DbClient,
   tokenId: string,
-): Promise<InternalResult<void>> {
-  const {error} = await createDbClient(env)
-    .from('email_verification_tokens')
-    .delete()
-    .eq('id', tokenId);
-  return error
-    ? {ok: false, status: 500, error: error.message}
-    : {ok: true, value: undefined};
+): Promise<void> {
+  unwrap(
+    await db.from('email_verification_tokens').delete().eq('id', tokenId),
+    'failed to discard the verification token',
+  );
 }
 
 /** The columns of a verification token that say whether it still works. */
@@ -203,10 +200,9 @@ function hasLiveToken(tokens: readonly TokenStateRow[], now: Date): boolean {
  * @param tournamentId The tournament whose entries to look at.
  */
 export async function fetchResendableEntryIds(
-  env: Bindings,
+  db: DbClient,
   tournamentId: string,
-): Promise<InternalResult<string[]>> {
-  const db = createDbClient(env);
+): Promise<string[]> {
   const result = await fetchAllRows((from, to) =>
     db
       .from('entries')
@@ -217,15 +213,15 @@ export async function fetchResendableEntryIds(
       .range(from, to),
   );
   if (result.error) {
-    return {ok: false, status: 500, error: result.error.message};
+    throw new UnexpectedFailure(
+      'failed to read the unconfirmed entries',
+      result.error,
+    );
   }
   const now = new Date();
-  return {
-    ok: true,
-    value: result.rows
-      .filter(row => !hasLiveToken(row.email_verification_tokens, now))
-      .map(row => row.id),
-  };
+  return result.rows
+    .filter(row => !hasLiveToken(row.email_verification_tokens, now))
+    .map(row => row.id);
 }
 
 /**
@@ -245,36 +241,37 @@ export async function fetchResendableEntryIds(
  */
 export async function prepareVerificationResend(
   env: Bindings,
+  db: DbClient,
   entryId: string,
   withdrawnTournaments?: readonly string[],
-): Promise<InternalResult<IssuedVerificationMail | null>> {
-  const db = createDbClient(env);
-  const {data, error} = await db
-    .from('entries')
-    .select(
-      `
+): Promise<IssuedVerificationMail | null> {
+  const data = unwrap(
+    await db
+      .from('entries')
+      .select(
+        `
         id, status, participants!inner(email),
         tournaments!inner(name, type, capacity, regions!inner(name)),
         email_verification_tokens(expires_at, used_at)
-      `,
-    )
-    .eq('id', entryId)
-    .maybeSingle();
-  if (error) {
-    return {ok: false, status: 500, error: error.message};
-  }
+        `,
+      )
+      .eq('id', entryId)
+      .maybeSingle(),
+    'failed to read the entry to remind',
+  );
   if (
     !data ||
     data.status !== 'pending_verification' ||
     hasLiveToken(data.email_verification_tokens, new Date())
   ) {
-    return {ok: true, value: null};
+    return null;
   }
 
   const {tournaments: tournament} = data;
   try {
     const issued = await issueVerificationMail(
       env,
+      db,
       data.id,
       data.participants.email,
       tournamentDisplayName(
@@ -285,14 +282,12 @@ export async function prepareVerificationResend(
       tournament.capacity !== null,
       withdrawnTournaments,
     );
-    return {ok: true, value: issued};
+    return issued;
   } catch (issueError) {
-    return {
-      ok: false,
-      status: 500,
-      error:
-        issueError instanceof Error ? issueError.message : String(issueError),
-    };
+    throw new UnexpectedFailure(
+      'failed to issue the verification mail',
+      issueError,
+    );
   }
 }
 

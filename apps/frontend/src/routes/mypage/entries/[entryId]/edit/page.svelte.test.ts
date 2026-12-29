@@ -20,6 +20,7 @@ const ENTRY: MypageEntryDetail = {
     type: 'saikyoi',
     regionId: '00000000-0000-0000-0000-000000000003',
     regionSlug: 'tokyo',
+    entriesPaused: false,
     entryOpensAt: '2020-01-01T00:00:00.000Z',
     entryClosesAt: '2099-01-01T00:00:00.000Z',
   },

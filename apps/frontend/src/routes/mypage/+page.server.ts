@@ -1,7 +1,5 @@
-import {error, fail, redirect} from '@sveltejs/kit';
-import {MypageEntrySchema} from '@regional-quiz/shared';
+import {error, redirect} from '@sveltejs/kit';
 import {createApiClient} from '$lib/api';
-import {dropCachedEntryList} from '$lib/server/entry-list-cache';
 import {
   clearParticipantSession,
   PARTICIPANT_LOGIN_PATH,
@@ -22,7 +20,18 @@ export const load: PageServerLoad = async ({cookies, fetch, url}) => {
     throw error(502, 'マイページ情報の取得に失敗しました');
   }
 
-  return {entries: await res.json()};
+  const entries = await res.json();
+  // The cancel page lands here with `?cancelled=<entryId>` to have the
+  // outcome said. The id is only trusted to pick one of the
+  // participant's own entries that really is cancelled, so an unknown,
+  // malformed or stale one shows nothing rather than an error.
+  const cancelledId = url.searchParams.get('cancelled');
+  const cancelledEntry =
+    entries.find(
+      entry => entry.id === cancelledId && entry.status === 'cancelled',
+    ) ?? null;
+
+  return {entries, cancelledEntry};
 };
 
 export const actions = {
@@ -47,54 +56,5 @@ export const actions = {
       clearParticipantSession(cookies, url);
     }
     redirect(303, PARTICIPANT_LOGIN_PATH);
-  },
-
-  cancel: async ({cookies, request, fetch, platform, url}) => {
-    const formData = await request.formData();
-    // The id travels in the body (one form per listed entry), so it's
-    // validated against the same schema the API answers with rather than
-    // passed through as-is.
-    const entryId = MypageEntrySchema.shape.id.safeParse(
-      formData.get('entryId'),
-    );
-    if (!entryId.success) {
-      return fail(400, {
-        error: 'キャンセルするエントリーを特定できませんでした',
-      });
-    }
-
-    const api = createApiClient(fetch);
-    const res = await api.api.mypage.entries[':entryId'].$delete({
-      param: {entryId: entryId.data},
-    });
-    if (!res.ok) {
-      if (res.status === 401) {
-        // The session can die between the page load and this submission.
-        redirectToParticipantLogin(cookies, url);
-      }
-      if (res.status === 404) {
-        return fail(404, {error: 'エントリーが見つかりません'});
-      }
-      return fail(502, {error: 'エントリーのキャンセルに失敗しました'});
-    }
-
-    // The entry now reads キャンセル on its tournament's public list (and
-    // may have promoted a waitlisted one), so the cached copy goes (#125).
-    // Which list that is travels with the form, from the same `load` data
-    // the entry id does. It is only trusted to name a cache entry: a forged
-    // pair drops some other list early, which costs one extra backend read.
-    const tournament = MypageEntrySchema.shape.tournament
-      .pick({regionSlug: true, type: true})
-      .safeParse({
-        regionSlug: formData.get('regionSlug'),
-        type: formData.get('tournamentType'),
-      });
-    if (tournament.success) {
-      await dropCachedEntryList(platform, url.origin, tournament.data);
-    }
-
-    // Nothing is returned on success: `load` re-runs after the action, so
-    // the entry re-renders as cancelled without a separate message.
-    return;
   },
 } satisfies Actions;

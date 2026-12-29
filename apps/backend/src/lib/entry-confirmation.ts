@@ -3,8 +3,8 @@ import {
   type EntryVerificationTournament,
 } from '@regional-quiz/shared';
 import type {Bindings} from '../types/env';
-import {createDbClient} from './db';
-import type {LibFailure} from './errors';
+import type {DbClient} from './db';
+import {UnexpectedFailure, type ClientFailure} from './errors';
 import {INVALID_TOKEN_SQLSTATE} from './pg-errors';
 import {hashToken} from './token';
 import {promoteAfterWaitlistedConfirmation} from './waitlist';
@@ -12,11 +12,12 @@ import {promoteAfterWaitlistedConfirmation} from './waitlist';
 /**
  * The 400 is the participant's problem -- the token is unknown, expired,
  * already used, or its entry is no longer awaiting verification -- and is the
- * only failure the caller may present as "this link is no longer valid". The
- * 500 is everything else (a Supabase outage, a timeout, a malformed response):
- * the token may well still be good, so the caller must report a server fault
- * instead, or the participant is told to enter again while their entry sits
- * in `pending_verification` and a re-entry is refused as a duplicate.
+ * only failure the caller may present as "this link is no longer valid".
+ * Everything else (a Supabase outage, a timeout, a malformed response) is
+ * thrown as an `UnexpectedFailure` and so answered as a server fault: the
+ * token may well still be good, and the participant must not be told to enter
+ * again while their entry sits in `pending_verification` and a re-entry is
+ * refused as a duplicate.
  */
 type ConfirmResult =
   | {
@@ -25,7 +26,7 @@ type ConfirmResult =
       entryStatus: 'confirmed' | 'waitlisted';
       tournament: EntryVerificationTournament | null;
     }
-  | LibFailure<400>;
+  | ClientFailure<400>;
 
 /**
  * Confirms the `entries` row a verification token was issued for.
@@ -49,14 +50,14 @@ type ConfirmResult =
  * concurrent confirmations for the same tournament or replays of the same
  * token can't race each other (see the migration for details).
  * @param env The Worker bindings.
+ * @param db The database client.
  * @param token The raw token from the verification link.
  */
 export async function confirmEntryByToken(
   env: Bindings,
+  db: DbClient,
   token: string,
 ): Promise<ConfirmResult> {
-  const db = createDbClient(env);
-
   const tokenHash = await hashToken(token);
   const {data, error} = await db.rpc('confirm_entry_by_token', {
     p_token_hash: tokenHash,
@@ -69,13 +70,13 @@ export async function confirmEntryByToken(
         error: COMMON_ERROR_CODES.INVALID_OR_EXPIRED_TOKEN,
       };
     }
-    return {ok: false, status: 500, error: error.message};
+    throw new UnexpectedFailure('failed to confirm the entry', error);
   }
 
-  const entry = await readConfirmedEntry(env, tokenHash);
+  const entry = await readConfirmedEntry(db, tokenHash);
   let entryStatus = data;
   if (entryStatus === 'waitlisted') {
-    entryStatus = await promoteIfSeatsAreFree(env, entry);
+    entryStatus = await promoteIfSeatsAreFree(env, db, entry);
   }
   return {
     ok: true,
@@ -101,10 +102,10 @@ interface ConfirmedEntry {
  * is then skipped, and caught up by the next one; see below.)
  */
 async function readConfirmedEntry(
-  env: Bindings,
+  db: DbClient,
   tokenHash: string,
 ): Promise<ConfirmedEntry | null> {
-  const {data, error} = await createDbClient(env)
+  const {data, error} = await db
     .from('email_verification_tokens')
     .select(
       'entry_id, entries(tournament_id, tournaments(type, regions(slug)))',
@@ -136,10 +137,12 @@ async function readConfirmedEntry(
  * order by the next promotion (the next queued confirmation, cancellation,
  * or capacity save).
  * @param env The Worker bindings.
+ * @param db The database client.
  * @param queued The queued entry, or `null` if it couldn't be read.
  */
 async function promoteIfSeatsAreFree(
   env: Bindings,
+  db: DbClient,
   queued: ConfirmedEntry | null,
 ): Promise<'confirmed' | 'waitlisted'> {
   if (!queued) {
@@ -151,6 +154,7 @@ async function promoteIfSeatsAreFree(
   try {
     const promoted = await promoteAfterWaitlistedConfirmation(
       env,
+      db,
       queued.tournamentId,
       queued.entryId,
     );

@@ -27,6 +27,20 @@ const OTHER_REGION_ID = '22222222-2222-2222-2222-222222222222';
 const TOURNAMENT_ID = '44444444-4444-4444-4444-444444444444';
 const ENTRY_ID = '55555555-5555-5555-5555-555555555555';
 
+/**
+ * Reads a response body as UTF-8 text, keeping a leading BOM.
+ * `Response.text()` strips the BOM, as the Encoding Standard says it should
+ * (Bun does so from 1.5), so it can't tell whether the CSV export carries
+ * the BOM Excel needs.
+ * @param res The response to read.
+ * @return The body, BOM included when it has one.
+ */
+async function readTextKeepingBom(res: Response): Promise<string> {
+  return new TextDecoder('utf-8', {ignoreBOM: true}).decode(
+    await res.arrayBuffer(),
+  );
+}
+
 async function regionalStaffCookie(
   regionId = REGION_ID,
   tournamentType = 'saikyoi',
@@ -381,7 +395,7 @@ describe('GET /staff/tournaments/:id/entries.csv (mocked Supabase)', () => {
       {headers: {cookie}},
       ENV,
     );
-    const body = await res.text();
+    const body = await readTextKeepingBom(res);
 
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toBe('text/csv; charset=utf-8');
@@ -408,7 +422,7 @@ describe('GET /staff/tournaments/:id/entries.csv (mocked Supabase)', () => {
     );
 
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe(
+    expect(await readTextKeepingBom(res)).toBe(
       '\uFEFF氏名,ふりがな,エントリーリスト掲載名,メールアドレス,ステータス,キャンセル待ち順位,エントリー日時,レギュレーション,自由記述,Tシャツサイズ,規約に同意する',
     );
   });
@@ -436,7 +450,7 @@ describe('GET /staff/tournaments/:id/entries.csv (mocked Supabase)', () => {
       {headers: {cookie}},
       ENV,
     );
-    const lines = (await res.text()).slice(1).split('\r\n');
+    const lines = (await readTextKeepingBom(res)).slice(1).split('\r\n');
 
     expect(res.status).toBe(200);
     // One header line plus every row of both pages.
@@ -466,7 +480,7 @@ describe('GET /staff/tournaments/:id/entries.csv (mocked Supabase)', () => {
       {headers: {cookie}},
       ENV,
     );
-    const lines = (await res.text()).slice(1).split('\r\n');
+    const lines = (await readTextKeepingBom(res)).slice(1).split('\r\n');
 
     expect(res.status).toBe(200);
     // One header line plus every row of all three trimmed pages.

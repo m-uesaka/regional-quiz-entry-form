@@ -1,4 +1,4 @@
-import {render, screen} from '@testing-library/svelte';
+import {render, screen, within} from '@testing-library/svelte';
 import {describe, expect, it} from 'vitest';
 import {
   ENTRY_STATUS_LABELS,
@@ -24,6 +24,7 @@ const ENTRIES: MypageEntry[] = [
       type: 'saikyoi',
       regionId: '00000000-0000-0000-0000-000000000003',
       regionSlug: 'tokyo',
+      entriesPaused: false,
       ...OPEN_PERIOD,
     },
   },
@@ -37,17 +38,31 @@ const ENTRIES: MypageEntry[] = [
       type: 'shinjinou',
       regionId: '00000000-0000-0000-0000-000000000003',
       regionSlug: 'tokyo',
+      entriesPaused: false,
       ...OPEN_PERIOD,
     },
   },
 ];
 
+const CLOSED_PERIOD = {
+  entryOpensAt: '2020-01-01T00:00:00.000Z',
+  entryClosesAt: '2020-01-02T00:00:00.000Z',
+};
+
 function renderPage(
   entries: MypageEntry[],
-  form: {error: string} | null = null,
+  cancelledEntry: MypageEntry | null = null,
 ) {
-  render(Page, {props: {params: {}, data: {loggedIn: true, entries}, form}});
+  render(Page, {
+    props: {
+      params: {},
+      data: {loggedIn: true, entries, cancelledEntry},
+      form: null,
+    },
+  });
 }
+
+const CANCEL_LINK_NAME = 'エントリーのキャンセル手続きへ';
 
 describe('mypage +page.svelte', () => {
   it('shows an entry for both the saikyoi and shinjinou tournament in the region', () => {
@@ -125,50 +140,100 @@ describe('mypage +page.svelte', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('offers a cancel button for every entry that is not already cancelled', () => {
+  it('links every entry that is not already cancelled to its own cancel page', () => {
     renderPage(ENTRIES);
 
-    const forms = screen
-      .getAllByRole('button', {name: 'エントリーをキャンセルする'})
-      .map(button => button.closest('form'));
-    expect(forms).toHaveLength(2);
+    const links = screen.getAllByRole('link', {name: CANCEL_LINK_NAME});
+    expect(links.map(link => link.getAttribute('href'))).toEqual([
+      `/mypage/entries/${ENTRIES[0].id}/cancel`,
+      `/mypage/entries/${ENTRIES[1].id}/cancel`,
+    ]);
+  });
+
+  it('cancels nothing from mypage itself', () => {
+    renderPage(ENTRIES);
+
+    // The cancellation happens on its own page, behind the typed name, so
+    // nothing here can be pressed into cancelling.
     expect(
-      forms.map(
-        form =>
-          form?.querySelector<HTMLInputElement>('input[name="entryId"]')?.value,
-      ),
-    ).toEqual([ENTRIES[0].id, ENTRIES[1].id]);
+      screen.queryByRole('button', {name: /キャンセル/}),
+    ).not.toBeInTheDocument();
+    expect(document.querySelector('form')).toBeNull();
+  });
+
+  it('keeps the cancel link off the row the edit link is on', () => {
+    renderPage([ENTRIES[0]]);
+
+    const edit = screen.getByRole('link', {name: '編集する'});
+    const cancel = screen.getByRole('link', {name: CANCEL_LINK_NAME});
+    expect(edit.parentElement).not.toContain(cancel);
   });
 
   it('still offers cancelling once the entry period has closed', () => {
     renderPage([
-      {
-        ...ENTRIES[0],
-        tournament: {
-          ...ENTRIES[0].tournament,
-          entryClosesAt: '2020-01-02T00:00:00.000Z',
-        },
-      },
+      {...ENTRIES[0], tournament: {...ENTRIES[0].tournament, ...CLOSED_PERIOD}},
     ]);
 
     expect(
-      screen.getByRole('button', {name: 'エントリーをキャンセルする'}),
+      screen.getByRole('link', {name: CANCEL_LINK_NAME}),
     ).toBeInTheDocument();
   });
 
-  it('offers no cancel button for an already-cancelled entry', () => {
+  it('offers no cancel link for an already-cancelled entry', () => {
     renderPage([{...ENTRIES[0], status: 'cancelled'}]);
 
     expect(
-      screen.queryByRole('button', {name: 'エントリーをキャンセルする'}),
+      screen.queryByRole('link', {name: CANCEL_LINK_NAME}),
     ).not.toBeInTheDocument();
   });
 
-  it('shows the error a failed cancellation came back with', () => {
-    renderPage(ENTRIES, {error: 'エントリーのキャンセルに失敗しました'});
+  it('shows no outcome when nothing was just cancelled', () => {
+    renderPage(ENTRIES);
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'エントリーのキャンセルに失敗しました',
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('says which entry was just cancelled and how to enter again', () => {
+    const cancelled: MypageEntry = {...ENTRIES[0], status: 'cancelled'};
+    renderPage([cancelled], cancelled);
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent(
+      `テスト地域大会(${TOURNAMENT_TYPE_LABELS.saikyoi})のエントリーをキャンセルしました。`,
     );
+    expect(status).toHaveTextContent('キャンセル待ちになります');
+    expect(
+      within(status).getByRole('link', {name: 'エントリーフォーム'}),
+    ).toHaveAttribute('href', '/tokyo/saikyoi/entry');
+  });
+
+  it('offers no re-entry link while the tournament has paused taking entries', () => {
+    const cancelled: MypageEntry = {
+      ...ENTRIES[0],
+      status: 'cancelled',
+      tournament: {...ENTRIES[0].tournament, entriesPaused: true},
+    };
+    renderPage([cancelled], cancelled);
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('のエントリーをキャンセルしました。');
+    expect(status).toHaveTextContent(
+      'この大会のエントリー受付は現在一時停止中のため、再エントリーできるのは受付が再開されてからです。',
+    );
+    expect(status).not.toHaveTextContent('申し込むこともできます');
+    expect(within(status).queryByRole('link')).not.toBeInTheDocument();
+  });
+
+  it('offers no re-entry once the entry period has closed', () => {
+    const cancelled: MypageEntry = {
+      ...ENTRIES[0],
+      status: 'cancelled',
+      tournament: {...ENTRIES[0].tournament, ...CLOSED_PERIOD},
+    };
+    renderPage([cancelled], cancelled);
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('のエントリーをキャンセルしました。');
+    expect(within(status).queryByRole('link')).not.toBeInTheDocument();
   });
 });

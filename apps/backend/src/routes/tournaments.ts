@@ -20,8 +20,8 @@ import {
   byTournamentSlugParams,
   requireOpenEntryPeriodOrStaff,
 } from '../middleware/entry-period';
-import {createDbClient, type TablesInsert, type TablesUpdate} from '../lib/db';
-import {internalError} from '../lib/errors';
+import {type TablesInsert, type TablesUpdate} from '../lib/db';
+import {unwrap} from '../lib/errors';
 import {FORM_FIELD_DEF_COLUMNS, toFormFieldDef} from '../lib/form-field-defs';
 import {
   badRequest,
@@ -167,19 +167,16 @@ function toTournamentUpdate(
 // which sub-app originally registered it.
 export const tournamentsRoute = new Hono<StaffEnv>()
   .get('/', requireGeneralStaff(), async c => {
-    const db = createDbClient(c.env);
-    const {data, error} = await db
-      .from('tournaments')
-      .select(TOURNAMENT_COLUMNS)
-      // The order general staff set with `PUT /order` below.
-      .order('display_order', {ascending: true})
-      .order('id', {ascending: true});
-    if (error) {
-      return c.json(
-        internalError('failed to read the tournaments', error),
-        500,
-      );
-    }
+    const db = c.get('db');
+    const data = unwrap(
+      await db
+        .from('tournaments')
+        .select(TOURNAMENT_COLUMNS)
+        // The order general staff set with `PUT /order` below.
+        .order('display_order', {ascending: true})
+        .order('id', {ascending: true}),
+      'failed to read the tournaments',
+    );
     return c.json(data.map(rowToTournament));
   })
   // Sets the order every tournament list is shown in -- the portal, the
@@ -197,7 +194,7 @@ export const tournamentsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('json', TournamentOrderInputSchema),
     async c => {
-      const {error} = await createDbClient(c.env).rpc('reorder_tournaments', {
+      const {error} = await c.get('db').rpc('reorder_tournaments', {
         p_tournament_ids: c.req.valid('json').tournamentIds,
       });
       if (error) {
@@ -223,16 +220,14 @@ export const tournamentsRoute = new Hono<StaffEnv>()
   // which the edit screen stopped fetching (#123). Registered before `/:id`,
   // which would otherwise take `question-sets` for an id and refuse it.
   .get('/question-sets', requireGeneralStaff(), async c => {
-    const {data, error} = await createDbClient(c.env)
-      .from('tournaments')
-      .select('question_set')
-      .not('question_set', 'is', null);
-    if (error) {
-      return c.json(
-        internalError('failed to read the question sets', error),
-        500,
-      );
-    }
+    const data = unwrap(
+      await c
+        .get('db')
+        .from('tournaments')
+        .select('question_set')
+        .not('question_set', 'is', null),
+      'failed to read the question sets',
+    );
     // `.not('is', null)` above keeps nulls out; the filter is only for the
     // column's nullable type.
     const names = new Set(
@@ -259,24 +254,21 @@ export const tournamentsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('param', IdParamSchema),
     async c => {
-      const db = createDbClient(c.env);
-      const {data, error} = await db
-        .from('tournaments')
-        .select(
-          `${TOURNAMENT_COLUMNS}, form_field_defs(${FORM_FIELD_DEF_COLUMNS})` as const,
-        )
-        .eq('id', c.req.valid('param').id)
-        .order('display_order', {
-          referencedTable: 'form_field_defs',
-          ascending: true,
-        })
-        .maybeSingle();
-      if (error) {
-        return c.json(
-          internalError('failed to read the tournament', error),
-          500,
-        );
-      }
+      const db = c.get('db');
+      const data = unwrap(
+        await db
+          .from('tournaments')
+          .select(
+            `${TOURNAMENT_COLUMNS}, form_field_defs(${FORM_FIELD_DEF_COLUMNS})` as const,
+          )
+          .eq('id', c.req.valid('param').id)
+          .order('display_order', {
+            referencedTable: 'form_field_defs',
+            ascending: true,
+          })
+          .maybeSingle(),
+        'failed to read the tournament',
+      );
       if (!data) {
         return c.json({error: 'tournament not found'}, 404);
       }
@@ -294,7 +286,7 @@ export const tournamentsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('json', TournamentCreateInputSchema),
     async c => {
-      const db = createDbClient(c.env);
+      const db = c.get('db');
       const {data, error} = await db
         .from('tournaments')
         .insert(toTournamentInsert(c.req.valid('json')))
@@ -317,7 +309,7 @@ export const tournamentsRoute = new Hono<StaffEnv>()
     validate('param', IdParamSchema),
     validate('json', TournamentUpdateInputSchema),
     async c => {
-      const db = createDbClient(c.env);
+      const db = c.get('db');
       const {id} = c.req.valid('param');
       const input = c.req.valid('json');
       const {data, error} = await db
@@ -350,7 +342,7 @@ export const tournamentsRoute = new Hono<StaffEnv>()
       };
       if (input.capacity !== undefined) {
         try {
-          promotion = await promoteWaitlistedEntries(c.env, id, {db});
+          promotion = await promoteWaitlistedEntries(c.env, db, id);
         } catch (e: unknown) {
           // The update is already committed, so failing the request would
           // tell staff it didn't go through. `promotion: null` says the
@@ -378,7 +370,7 @@ export const tournamentsRoute = new Hono<StaffEnv>()
     requireGeneralStaff(),
     validate('param', IdParamSchema),
     async c => {
-      const db = createDbClient(c.env);
+      const db = c.get('db');
       const {data, error} = await db
         .from('tournaments')
         .delete()
@@ -420,13 +412,10 @@ export const tournamentsRoute = new Hono<StaffEnv>()
     validate('param', IdParamSchema),
     validate('json', TournamentResetInputSchema),
     async c => {
-      const {data, error} = await createDbClient(c.env).rpc(
-        'reset_tournament_entries',
-        {
-          p_tournament_id: c.req.valid('param').id,
-          p_delete_participants: c.req.valid('json').deleteParticipants,
-        },
-      );
+      const {data, error} = await c.get('db').rpc('reset_tournament_entries', {
+        p_tournament_id: c.req.valid('param').id,
+        p_delete_participants: c.req.valid('json').deleteParticipants,
+      });
       if (error) {
         const {body, status} = mapPgError(
           error,

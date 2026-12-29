@@ -1,4 +1,4 @@
-import {type ClientFailureStatus, internalError} from './errors';
+import {type ClientFailureStatus, UnexpectedFailure} from './errors';
 
 // The codes a Postgres or PostgREST failure can carry that this backend
 // tells apart, gathered here so each is defined once (#199).
@@ -113,9 +113,11 @@ export const IMPORT_ACTION_STALE_SQLSTATE = 'P0006';
 export const ENTRY_PERIOD_OPEN_SQLSTATE = 'P0007';
 
 /**
- * Raised by `check_entry_seat()` (0040, 0041) for a seat outside the
- * participant's region: a concurrent submission moved the participant to
- * another region after this one last looked.
+ * Raised by `check_entry_seat()` (0041, redefined in 0043) when the
+ * participant already holds a seat in another region's tournament on the
+ * same question set (`participant_holds_conflicting_region()`). That trigger
+ * is the only place the rule is enforced; the name dates from 0040, when it
+ * compared the tournament's region with `participants.region_id`.
  */
 export const PARTICIPANT_REGION_SQLSTATE = 'P0008';
 
@@ -137,6 +139,15 @@ export const DUAL_ENTRY_SHARED_QUESTION_SET_SQLSTATE = 'P0010';
  * would change the region or type of a tournament that has entries.
  */
 export const TOURNAMENT_REGION_TYPE_LOCKED_SQLSTATE = 'P0011';
+
+/**
+ * Raised by `check_entry_seat()` (0057) when an update written straight to
+ * `entries` takes a cancelled row back, instead of going through
+ * `reenter_cancelled_entry()`, which takes the participant row first. No
+ * code path of the Worker does that, so no route names this code: it is
+ * answered as any unexpected failure, with a 500.
+ */
+export const DIRECT_REENTRY_SQLSTATE = 'P0012';
 
 /**
  * What a tournament or region write refused with
@@ -252,7 +263,8 @@ function constraintNamed(message: string | undefined): string | null {
  * Turns a failure supabase-js returned into the route's response: the entry
  * of `table` for its code and the constraint it names (`constraintKey()`),
  * else for its code alone, or -- for anything the route can't name --
- * `internalError()`'s body with a 500, logging the failure.
+ * thrown as an `UnexpectedFailure`, which `app.onError` logs and answers
+ * with a 500.
  *
  * Returned rather than answered, so that the route's `c.json(body, status)`
  * keeps the statuses `hc<AppType>()` reads.
@@ -265,7 +277,7 @@ export function mapPgError<S extends ClientFailureStatus>(
   error: {code?: string; message?: string},
   table: PgErrorTable<S>,
   context: string,
-): {body: {error: string}; status: S | 500} {
+): {body: {error: string}; status: S} {
   const answerFor = (key: string) =>
     Object.hasOwn(table, key) ? table[key] : undefined;
   const constraint = constraintNamed(error.message);
@@ -279,5 +291,5 @@ export function mapPgError<S extends ClientFailureStatus>(
   if (answer !== undefined) {
     return {body: {error: answer.error}, status: answer.status};
   }
-  return {body: internalError(context, error), status: 500};
+  throw new UnexpectedFailure(context, error);
 }

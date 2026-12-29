@@ -80,9 +80,8 @@ describe.skipIf(!(await isDbReachable()))(
           select id from regions where slug like ${testRegionSlug + '%'}
         )
       )`;
-      await sql`delete from participants where region_id in (
-        select id from regions where slug like ${testRegionSlug + '%'}
-      )`;
+      // Every participant of this suite is `mypage-...@example.com`.
+      await sql`delete from participants where email like 'mypage-%@example.com'`;
       await sql`delete from regulations where tournament_id in (
         select id from tournaments where region_id in (
           select id from regions where slug like ${testRegionSlug + '%'}
@@ -112,15 +111,21 @@ describe.skipIf(!(await isDbReachable()))(
     async function createTournament(
       regionId: string,
       type: 'saikyoi' | 'shinjinou',
-      options: {entryOpensAt?: string; entryClosesAt?: string} = {},
+      options: {
+        entryOpensAt?: string;
+        entryClosesAt?: string;
+        entriesPaused?: boolean;
+      } = {},
     ): Promise<string> {
       const [tournament] = await sql`
         insert into tournaments (
-          region_id, type, name, entry_opens_at, entry_closes_at
+          region_id, type, name, entry_opens_at, entry_closes_at,
+          entries_paused
         ) values (
           ${regionId}, ${type}, 'テスト大会',
           ${options.entryOpensAt ?? new Date(Date.now() - 86_400_000).toISOString()},
-          ${options.entryClosesAt ?? new Date().toISOString()}
+          ${options.entryClosesAt ?? new Date().toISOString()},
+          ${options.entriesPaused ?? false}
         )
         returning id
       `;
@@ -140,14 +145,11 @@ describe.skipIf(!(await isDbReachable()))(
      * A participant whose address is verified: `requireParticipant()`
      * refuses any session of one that isn't (#189).
      */
-    async function createParticipant(
-      regionId: string,
-      email: string,
-    ): Promise<string> {
+    async function createParticipant(email: string): Promise<string> {
       const [participant] = await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
-        ) values (${regionId}, ${email}, 'hash', now())
+          email, password_hash, email_verified_at
+        ) values (${email}, 'hash', now())
         returning id
       `;
       return participant.id as string;
@@ -199,12 +201,8 @@ describe.skipIf(!(await isDbReachable()))(
       const regionId = await createRegion('own');
       const tournamentId = await createTournament(regionId, 'saikyoi');
       const regulationId = await createRegulation(tournamentId);
-      const participantId = await createParticipant(
-        regionId,
-        'mypage-own@example.com',
-      );
+      const participantId = await createParticipant('mypage-own@example.com');
       const otherParticipantId = await createParticipant(
-        regionId,
         'mypage-other@example.com',
       );
       await createEntry(participantId, tournamentId, regulationId);
@@ -227,6 +225,49 @@ describe.skipIf(!(await isDbReachable()))(
       expect(body[0].tournament.regionSlug).toBe(`${testRegionSlug}-own`);
     });
 
+    it.each([true, false])(
+      "carries the tournament's entries-paused flag (%p) on the list and the detail",
+      async entriesPaused => {
+        // Mypage tells a participant whether a cancelled entry can be made
+        // again, which a paused tournament refuses within its period (0039).
+        const regionId = await createRegion(`paused-${entriesPaused}`);
+        const tournamentId = await createTournament(regionId, 'saikyoi', {
+          entriesPaused,
+        });
+        const regulationId = await createRegulation(tournamentId);
+        const participantId = await createParticipant(
+          `mypage-paused-${entriesPaused}@example.com`,
+        );
+        const entryId = await createEntry(
+          participantId,
+          tournamentId,
+          regulationId,
+        );
+        const headers = {cookie: await participantCookie(participantId)};
+
+        const listRes = await app.request(
+          '/api/mypage/entries',
+          {headers},
+          env,
+        );
+        const detailRes = await app.request(
+          `/api/mypage/entries/${entryId}`,
+          {headers},
+          env,
+        );
+        type Body = {tournament: {entriesPaused: boolean}};
+        const list = (await listRes.json()) as Body[];
+        const detail = (await detailRes.json()) as Body;
+
+        expect(listRes.status).toBe(200);
+        expect(list.map(entry => entry.tournament.entriesPaused)).toEqual([
+          entriesPaused,
+        ]);
+        expect(detailRes.status).toBe(200);
+        expect(detail.tournament.entriesPaused).toBe(entriesPaused);
+      },
+    );
+
     it('returns entries for both saikyoi and shinjinou in the same region', async () => {
       // Only a dual-entry region can hold this shape at all: everywhere else
       // `check_entry_seat()` (migration 0041) refuses the second row.
@@ -235,10 +276,7 @@ describe.skipIf(!(await isDbReachable()))(
       const shinjinouId = await createTournament(regionId, 'shinjinou');
       const saikyoiRegulationId = await createRegulation(saikyoiId);
       const shinjinouRegulationId = await createRegulation(shinjinouId);
-      const participantId = await createParticipant(
-        regionId,
-        'mypage-both@example.com',
-      );
+      const participantId = await createParticipant('mypage-both@example.com');
       await createEntry(participantId, saikyoiId, saikyoiRegulationId);
       await createEntry(participantId, shinjinouId, shinjinouRegulationId);
 
@@ -309,7 +347,6 @@ describe.skipIf(!(await isDbReachable()))(
       );
       const regulationId = await createRegulation(tournamentId);
       const participantId = await createParticipant(
-        regionId,
         'mypage-detail@example.com',
       );
       const entryId = await createEntry(
@@ -353,11 +390,9 @@ describe.skipIf(!(await isDbReachable()))(
       );
       const regulationId = await createRegulation(tournamentId);
       const ownerId = await createParticipant(
-        regionId,
         'mypage-detail-owner@example.com',
       );
       const otherId = await createParticipant(
-        regionId,
         'mypage-detail-intruder@example.com',
       );
       const entryId = await createEntry(ownerId, tournamentId, regulationId);
@@ -372,9 +407,7 @@ describe.skipIf(!(await isDbReachable()))(
     });
 
     it('rejects a PATCH with an invalid body with 400', async () => {
-      const regionId = await createRegion('patch-invalid');
       const participantId = await createParticipant(
-        regionId,
         'mypage-patch-invalid@example.com',
       );
 
@@ -395,9 +428,7 @@ describe.skipIf(!(await isDbReachable()))(
     });
 
     it('rejects a session issued before the password was reset with 401', async () => {
-      const regionId = await createRegion('reset-cuts-session');
       const participantId = await createParticipant(
-        regionId,
         'mypage-reset-cuts-session@example.com',
       );
       // The session is matched on the stamp to the millisecond. On a fast
@@ -445,10 +476,7 @@ describe.skipIf(!(await isDbReachable()))(
         OPEN_PERIOD,
       );
       const regulationId = await createRegulation(tournamentId);
-      const participantId = await createParticipant(
-        regionId,
-        'mypage-patch@example.com',
-      );
+      const participantId = await createParticipant('mypage-patch@example.com');
       const entryId = await createEntry(
         participantId,
         tournamentId,
@@ -477,7 +505,6 @@ describe.skipIf(!(await isDbReachable()))(
       });
       const regulationId = await createRegulation(tournamentId);
       const participantId = await createParticipant(
-        regionId,
         'mypage-patch-closed@example.com',
       );
       const entryId = await createEntry(
@@ -521,7 +548,6 @@ describe.skipIf(!(await isDbReachable()))(
       );
       const regulationId = await createRegulation(tournamentId);
       const participantId = await createParticipant(
-        regionId,
         'mypage-delete@example.com',
       );
       const entryId = await createEntry(
@@ -549,11 +575,9 @@ describe.skipIf(!(await isDbReachable()))(
       );
       const regulationId = await createRegulation(tournamentId);
       const ownerId = await createParticipant(
-        regionId,
         'mypage-delete-owner@example.com',
       );
       const otherId = await createParticipant(
-        regionId,
         'mypage-delete-intruder@example.com',
       );
       const entryId = await createEntry(ownerId, tournamentId, regulationId);

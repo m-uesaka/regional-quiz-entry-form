@@ -4,9 +4,8 @@ import {
   type Tournament,
   type TournamentType,
 } from '@regional-quiz/shared';
-import type {Bindings} from '../types/env';
-import {createDbClient, type Tables} from './db';
-import {internalError} from './errors';
+import {type DbClient, type Tables} from './db';
+import {unwrap} from './errors';
 
 /**
  * Shape of a `tournaments` row as returned by Supabase (snake_case). `name`
@@ -78,52 +77,27 @@ export function rowToTournament(row: TournamentRow): Tournament {
 }
 
 /**
- * Thrown when Supabase itself failed, as opposed to answering that there is
- * no such tournament. The two are told apart by the callers — a missing
- * tournament is a 404, an unreachable database a 500 — and a thrown error
- * is what lets a resolver keep the plain `TournamentRow | null` return type
- * the entry-period middleware expects.
- */
-export class TournamentLookupError extends Error {
-  constructor(readonly cause: unknown) {
-    super('failed to read the tournament');
-    this.name = 'TournamentLookupError';
-  }
-}
-
-/**
- * Logs a failed tournament read and returns the body to answer it with.
- *
- * Shared by every caller of the lookups below, so the log line is the same
- * whichever route or guard hit the outage, and a `TournamentLookupError` is
- * unwrapped to the Supabase error it carries.
- * @param e What the lookup threw.
- */
-export function tournamentLookupFailure(e: unknown): {error: string} {
-  const cause = e instanceof TournamentLookupError ? e.cause : e;
-  return internalError('failed to read the tournament', cause);
-}
-
-/**
  * Reads one tournament by its primary key.
- * @param env The Worker bindings.
+ *
+ * A failure of Supabase itself, as opposed to its answering that there is no
+ * such tournament, is thrown (`unwrap()`): a missing tournament is a 404 the
+ * caller answers, an unreachable database a 500 `app.onError` answers.
+ * @param db The database client.
  * @param tournamentId The tournament's UUID.
  * @return The row, or `null` if no tournament has that id.
  */
 export async function fetchTournamentById(
-  env: Bindings,
+  db: DbClient,
   tournamentId: string,
 ): Promise<TournamentRow | null> {
-  const db = createDbClient(env);
-  const {data, error} = await db
-    .from('tournaments')
-    .select(TOURNAMENT_COLUMNS)
-    .eq('id', tournamentId)
-    .maybeSingle();
-  if (error) {
-    throw new TournamentLookupError(error);
-  }
-  return data;
+  return unwrap(
+    await db
+      .from('tournaments')
+      .select(TOURNAMENT_COLUMNS)
+      .eq('id', tournamentId)
+      .maybeSingle(),
+    'failed to read the tournament',
+  );
 }
 
 /**
@@ -136,26 +110,24 @@ export async function fetchTournamentById(
  * an inner join, so a missing region comes back as no row at all, the same
  * answer as a missing tournament. The embed is the same `regions(name)` every
  * `TournamentRow` carries, made inner so it can also be filtered on.
- * @param env The Worker bindings.
+ * @param db The database client.
  * @param regionSlug The region's slug.
  * @param tournamentSlug The tournament's type.
  * @return The row, or `null` if either the region or the tournament is
  *     missing — the caller cannot act on which of the two it was.
  */
 export async function fetchTournamentBySlug(
-  env: Bindings,
+  db: DbClient,
   regionSlug: string,
   tournamentSlug: TournamentType,
 ): Promise<TournamentRow | null> {
-  const db = createDbClient(env);
-  const {data, error} = await db
-    .from('tournaments')
-    .select(`${TOURNAMENT_OWN_COLUMNS}, regions!inner(name)` as const)
-    .eq('regions.slug', regionSlug)
-    .eq('type', tournamentSlug)
-    .maybeSingle();
-  if (error) {
-    throw new TournamentLookupError(error);
-  }
-  return data;
+  return unwrap(
+    await db
+      .from('tournaments')
+      .select(`${TOURNAMENT_OWN_COLUMNS}, regions!inner(name)` as const)
+      .eq('regions.slug', regionSlug)
+      .eq('type', tournamentSlug)
+      .maybeSingle(),
+    'failed to read the tournament',
+  );
 }

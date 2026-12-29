@@ -40,10 +40,13 @@
 
 import type {EntryNoticeReason} from './entry-notice';
 import type {Bindings} from '../types/env';
+import type {DbClient} from './db';
 import {buildEntryNoticeMail} from './entry-notice';
+import {UnexpectedFailure} from './errors';
 import {
   discardVerificationToken,
   prepareVerificationResend,
+  type IssuedVerificationMail,
 } from './entry-verification';
 import {MailSendError, createMailSender, type SendMailInput} from './mailer';
 import {MAIL_QUEUE_MAX_ATTEMPTS} from './bulk-mail-queue';
@@ -134,20 +137,23 @@ async function deferredMailAllowed(
  * on the last one.
  * @param messages The batch's deferred entry mails.
  * @param env The Worker bindings.
+ * @param db The database client.
  */
 export async function handleDeferredEntryMail(
   messages: ReadonlyArray<Message<DeferredEntryMailMessage>>,
   env: Bindings,
+  db: DbClient,
 ): Promise<void> {
   const mailer = createMailSender(env);
   for (const message of messages) {
-    await handleOne(message, env, mailer);
+    await handleOne(message, env, db, mailer);
   }
 }
 
 async function handleOne(
   message: Message<DeferredEntryMailMessage>,
   env: Bindings,
+  db: DbClient,
   mailer: ReturnType<typeof createMailSender>,
 ): Promise<void> {
   const body = message.body;
@@ -167,25 +173,31 @@ async function handleOne(
   if (body.kind === 'deferred-verification') {
     // Read first, and before the limiter is spent: most of a flood is
     // entries a later submission has already replaced.
-    const prepared = await prepareVerificationResend(
-      env,
-      body.entryId,
-      body.withdrawnTournaments,
-    );
-    if (!prepared.ok) {
+    let prepared: IssuedVerificationMail | null;
+    try {
+      prepared = await prepareVerificationResend(
+        env,
+        db,
+        body.entryId,
+        body.withdrawnTournaments,
+      );
+    } catch (error) {
+      if (!(error instanceof UnexpectedFailure)) {
+        throw error;
+      }
       console.error('failed to prepare a deferred verification mail', {
         entryId: body.entryId,
-        error: prepared.error,
+        error,
       });
       later('prepare');
       return;
     }
-    if (prepared.value === null) {
+    if (prepared === null) {
       // Replaced, confirmed, cancelled or given a link since: nothing to do.
       message.ack();
       return;
     }
-    ({mail, tokenId} = prepared.value);
+    ({mail, tokenId} = prepared);
   } else {
     mail = buildEntryNoticeMail(
       env,
@@ -198,10 +210,14 @@ async function handleOne(
 
   const discardToken = async () => {
     if (tokenId === undefined) return;
-    const discarded = await discardVerificationToken(env, tokenId);
-    if (!discarded.ok) {
+    try {
+      await discardVerificationToken(db, tokenId);
+    } catch (error) {
+      if (!(error instanceof UnexpectedFailure)) {
+        throw error;
+      }
       console.error('failed to discard an undelivered verification token', {
-        error: discarded.error,
+        error,
       });
     }
   };

@@ -1,12 +1,14 @@
 import {afterAll, beforeAll, describe, expect, it, spyOn} from 'bun:test';
+import {createDbClient} from './db';
+import {UnexpectedFailure} from './errors';
 import {SQL} from 'bun';
 import type {EntryInput, TournamentType} from '@regional-quiz/shared';
 import {
   checkEntrySubmission,
   createEntry,
   createEntryForParticipant,
-  createEntryUnauthenticated,
 } from './entry-submission';
+import {createEntryUnauthenticated} from './entry-unauthenticated';
 import {hashPassword, verifyPassword} from './password';
 import {testBindings} from '../test-support/bindings';
 import {
@@ -231,6 +233,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({regulationIds: [fixture.regulationId]}),
       );
@@ -252,6 +255,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({regulationIds: [otherRegulation.id as string]}),
       );
@@ -276,6 +280,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [otherRegulation.id as string, fixture.regulationId],
@@ -290,6 +295,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({regulationIds: []}),
       );
@@ -308,6 +314,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId, secondRegulation.id as string],
@@ -336,6 +343,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId, otherTournament.regulationId],
@@ -362,13 +370,14 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
-        ) values (${fixtureA.regionId}, ${email}, ${await hashPassword('quiz-entry-pass1')}, now())
+          email, password_hash, email_verified_at
+        ) values (${email}, ${await hashPassword('quiz-entry-pass1')}, now())
       `;
       await enterAsConfirmed(email, fixtureA.tournamentId);
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixtureB.tournamentId,
         validInput({email, regulationIds: [fixtureB.regulationId]}),
       );
@@ -386,17 +395,17 @@ describe.skipIf(!dbReachable)(
 
       // Past 0021's length check, which the route's own schema would have
       // stopped first.
-      const result = await createEntry(
-        env,
-        fixture.tournamentId,
-        validInput({
-          name: 'あ'.repeat(101),
-          regulationIds: [fixture.regulationId],
-        }),
-      );
-
-      expect(result.ok).toBe(false);
-      expect(!result.ok && result.status).toBe(500);
+      await expect(
+        createEntry(
+          env,
+          createDbClient(env),
+          fixture.tournamentId,
+          validInput({
+            name: 'あ'.repeat(101),
+            regulationIds: [fixture.regulationId],
+          }),
+        ),
+      ).rejects.toBeInstanceOf(UnexpectedFailure);
     });
 
     it('rejects re-entry under an existing email with the wrong password', async () => {
@@ -404,12 +413,13 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
-        ) values (${fixture.regionId}, ${email}, ${await hashPassword('the-real-password')}, now())
+          email, password_hash, email_verified_at
+        ) values (${email}, ${await hashPassword('the-real-password')}, now())
       `;
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           email,
@@ -431,11 +441,20 @@ describe.skipIf(!dbReachable)(
       tournamentId: string,
       input: EntryInput,
     ): Promise<Awaited<ReturnType<typeof createEntryUnauthenticated>>> {
-      const check = await checkEntrySubmission(env, tournamentId, input);
+      const check = await checkEntrySubmission(
+        createDbClient(env),
+        tournamentId,
+        input,
+      );
       if (!check.ok) {
         throw new Error(`the submission was refused: ${check.error}`);
       }
-      return createEntryUnauthenticated(env, check.tournament, input);
+      return createEntryUnauthenticated(
+        env,
+        createDbClient(env),
+        check.tournament,
+        input,
+      );
     }
 
     it('createEntryUnauthenticated notifies by mail instead of failing on a wrong password', async () => {
@@ -443,8 +462,8 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
-        ) values (${fixture.regionId}, ${email}, ${await hashPassword('the-real-password')}, now())
+          email, password_hash, email_verified_at
+        ) values (${email}, ${await hashPassword('the-real-password')}, now())
       `;
       mailSendCount = 0;
 
@@ -468,8 +487,8 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
-        ) values (${fixtureA.regionId}, ${email}, ${await hashPassword('quiz-entry-pass1')}, now())
+          email, password_hash, email_verified_at
+        ) values (${email}, ${await hashPassword('quiz-entry-pass1')}, now())
       `;
       await enterAsConfirmed(email, fixtureA.tournamentId);
       mailSendCount = 0;
@@ -488,8 +507,8 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const [participant] = await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
-        ) values (${fixture.regionId}, ${email}, ${await hashPassword('the-real-password')}, now())
+          email, password_hash, email_verified_at
+        ) values (${email}, ${await hashPassword('the-real-password')}, now())
         returning id
       `;
 
@@ -529,6 +548,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({regulationIds: [fixture.regulationId]}),
       );
@@ -561,14 +581,9 @@ describe.skipIf(!dbReachable)(
       }) as typeof fetch;
 
       try {
-        const failedResult = await createEntry(
-          env,
-          fixture.tournamentId,
-          input,
-        );
-
-        expect(failedResult.ok).toBe(false);
-        expect(!failedResult.ok && failedResult.status).toBe(500);
+        await expect(
+          createEntry(env, createDbClient(env), fixture.tournamentId, input),
+        ).rejects.toBeInstanceOf(UnexpectedFailure);
         const rows = await sql`
           select id from entries
           where tournament_id = ${fixture.tournamentId}
@@ -579,7 +594,12 @@ describe.skipIf(!dbReachable)(
       }
 
       mailSendCount = 0;
-      const retryResult = await createEntry(env, fixture.tournamentId, input);
+      const retryResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(retryResult.ok).toBe(true);
       expect(mailSendCount).toBe(1);
@@ -616,10 +636,9 @@ describe.skipIf(!dbReachable)(
       const consoleError = spyOn(console, 'error').mockImplementation(() => {});
 
       try {
-        const result = await createEntry(env, fixture.tournamentId, input);
-
-        expect(result.ok).toBe(false);
-        expect(!result.ok && result.status).toBe(500);
+        await expect(
+          createEntry(env, createDbClient(env), fixture.tournamentId, input),
+        ).rejects.toBeInstanceOf(UnexpectedFailure);
         const messages = consoleError.mock.calls.map(call => call[0]);
         expect(messages).toContain('failed to delete the verification tokens');
         expect(messages).toContain('failed to delete the entry');
@@ -634,6 +653,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId],
@@ -655,6 +675,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId],
@@ -683,7 +704,12 @@ describe.skipIf(!dbReachable)(
         customFieldValues: {t_shirt_size: 'M', junk: 'x'},
       });
 
-      const result = await createEntry(env, fixture.tournamentId, input);
+      const result = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(result.ok).toBe(false);
       expect(!result.ok && result.status).toBe(400);
@@ -705,6 +731,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId],
@@ -722,6 +749,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId],
@@ -739,6 +767,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           regulationIds: [fixture.regulationId],
@@ -753,11 +782,21 @@ describe.skipIf(!dbReachable)(
     it('rejects a second entry for a tournament the participant is already in', async () => {
       const fixture = await createFixture('duplicate');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       await verifyAddress(input.email);
 
-      const secondResult = await createEntry(env, fixture.tournamentId, input);
+      const secondResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(secondResult.ok).toBe(false);
       expect(!secondResult.ok && secondResult.status).toBe(409);
@@ -766,7 +805,12 @@ describe.skipIf(!dbReachable)(
     it('reuses the same entry row with pending_verification status after cancellation', async () => {
       const fixture = await createFixture('re-entry');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       if (!firstResult.ok) return;
       await verifyAddress(input.email);
@@ -780,6 +824,7 @@ describe.skipIf(!dbReachable)(
       mailSendCount = 0;
       const reEntryResult = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         // A re-entry is a fresh submission of the form, so its contents may
         // differ from the cancelled entry's.
@@ -806,7 +851,12 @@ describe.skipIf(!dbReachable)(
     it('restores the cancellation when the re-entry verification email fails', async () => {
       const fixture = await createFixture('re-entry-mail-failure');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       if (!firstResult.ok) return;
       await verifyAddress(input.email);
@@ -816,6 +866,17 @@ describe.skipIf(!dbReachable)(
             confirmed_at = now()
         where id = ${firstResult.entry.id}
       `;
+      // The whole row, whatever its columns: a column
+      // `reenter_cancelled_entry()` came to overwrite without
+      // `rollbackEntry()` restoring it shows up here (#261).
+      const wholeRow = async () => {
+        const [{entry}] = await sql`
+          select to_jsonb(e) - 'updated_at' as entry
+          from entries e where e.id = ${firstResult.entry.id}
+        `;
+        return entry;
+      };
+      const cancelledRow = await wholeRow();
       const previousFetch = globalThis.fetch;
       globalThis.fetch = (async (
         requestInput: RequestInfo | URL,
@@ -832,16 +893,16 @@ describe.skipIf(!dbReachable)(
       }) as typeof fetch;
 
       try {
-        const failedResult = await createEntry(env, fixture.tournamentId, {
-          // A re-entry submits its own form contents, which the reuse update
-          // writes over the cancelled entry's before the mail is attempted.
-          ...input,
-          displayName: '再エントリー太郎',
-          freeText: '再エントリーの備考',
-        });
-
-        expect(failedResult.ok).toBe(false);
-        expect(!failedResult.ok && failedResult.status).toBe(500);
+        await expect(
+          createEntry(env, createDbClient(env), fixture.tournamentId, {
+            // A re-entry submits its own form contents, which the reuse update
+            // writes over the cancelled entry's before the mail is attempted.
+            ...input,
+            displayName: '再エントリー太郎',
+            freeText: '再エントリーの備考',
+          }),
+        ).rejects.toBeInstanceOf(UnexpectedFailure);
+        expect(await wholeRow()).toEqual(cancelledRow);
         // The row the re-entry reused is still there, back in the
         // cancellation it came from rather than deleted — and carrying the
         // original entry's contents, not the failed re-entry's.
@@ -869,6 +930,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -882,6 +944,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -905,6 +968,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -933,6 +997,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -942,6 +1007,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntryForParticipant(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         await participantIdOf(email),
         validInput({regulationIds: [shinjinou.regulationId]}),
@@ -973,7 +1039,12 @@ describe.skipIf(!dbReachable)(
           email,
           regulationIds: [saikyoi.regulationId],
         });
-        const cancelled = await createEntry(env, saikyoi.tournamentId, input);
+        const cancelled = await createEntry(
+          env,
+          createDbClient(env),
+          saikyoi.tournamentId,
+          input,
+        );
         if (!cancelled.ok) throw new Error(cancelled.error);
         if (verified) {
           await verifyAddress(email);
@@ -992,10 +1063,15 @@ describe.skipIf(!dbReachable)(
             (${cancelled.entry.id}, ${crypto.randomUUID()}, now() - interval '1 hour'),
             (${cancelled.entry.id}, ${'live-' + crypto.randomUUID()}, now() + interval '1 hour')
         `;
-        const held = await createEntry(env, shinjinou.tournamentId, {
-          ...input,
-          regulationIds: [shinjinou.regulationId],
-        });
+        const held = await createEntry(
+          env,
+          createDbClient(env),
+          shinjinou.tournamentId,
+          {
+            ...input,
+            regulationIds: [shinjinou.regulationId],
+          },
+        );
         if (!held.ok) throw new Error(held.error);
         mailSendCount = 0;
         return {
@@ -1019,7 +1095,7 @@ describe.skipIf(!dbReachable)(
           where entry_id = ${entryId} order by regulation_id
         `;
         const [participant] = await sql`
-          select region_id, password_hash, email_verified_at
+          select password_hash, email_verified_at
           from participants where email = ${email}
         `;
         return {entry, regulations: [...regulations], participant};
@@ -1041,10 +1117,15 @@ describe.skipIf(!dbReachable)(
         const seat = await holdOtherTournament('re-entry-dual-off');
         const before = await readState(seat.cancelledEntryId, seat.input.email);
 
-        const result = await createEntry(env, seat.tournamentId, {
-          ...seat.input,
-          displayName: '再エントリー太郎',
-        });
+        const result = await createEntry(
+          env,
+          createDbClient(env),
+          seat.tournamentId,
+          {
+            ...seat.input,
+            displayName: '再エントリー太郎',
+          },
+        );
 
         expect(result.ok).toBe(false);
         expect(!result.ok && result.status).toBe(409);
@@ -1054,7 +1135,6 @@ describe.skipIf(!dbReachable)(
         expect(
           await readState(seat.cancelledEntryId, seat.input.email),
         ).toEqual(before);
-        expect(before.participant.region_id).toBe(seat.regionId);
         expect(mailSendCount).toBe(0);
         // The token cleanup is rolled back with the refused write.
         expect(await tokenHashes(seat.cancelledEntryId)).toHaveLength(3);
@@ -1066,7 +1146,12 @@ describe.skipIf(!dbReachable)(
         });
         const before = await readState(seat.cancelledEntryId, seat.input.email);
 
-        const result = await createEntry(env, seat.tournamentId, seat.input);
+        const result = await createEntry(
+          env,
+          createDbClient(env),
+          seat.tournamentId,
+          seat.input,
+        );
 
         expect(!result.ok && result.error).toBe(
           'already entered another tournament in this region',
@@ -1099,6 +1184,7 @@ describe.skipIf(!dbReachable)(
 
         const result = await createEntryForParticipant(
           env,
+          createDbClient(env),
           seat.tournamentId,
           await participantIdOf(seat.input.email),
           seat.input,
@@ -1117,7 +1203,12 @@ describe.skipIf(!dbReachable)(
 
       it('goes through with a fresh link once the other entry is cancelled', async () => {
         const seat = await holdOtherTournament('re-entry-dual-off-retry');
-        const refused = await createEntry(env, seat.tournamentId, seat.input);
+        const refused = await createEntry(
+          env,
+          createDbClient(env),
+          seat.tournamentId,
+          seat.input,
+        );
         const before = await tokenHashes(seat.cancelledEntryId);
         await sql`
           update entries set status = 'cancelled', cancelled_at = now()
@@ -1125,7 +1216,12 @@ describe.skipIf(!dbReachable)(
         `;
         mailSendCount = 0;
 
-        const result = await createEntry(env, seat.tournamentId, seat.input);
+        const result = await createEntry(
+          env,
+          createDbClient(env),
+          seat.tournamentId,
+          seat.input,
+        );
 
         expect(refused.ok).toBe(false);
         expect(result.ok).toBe(true);
@@ -1148,6 +1244,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -1155,6 +1252,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -1170,6 +1268,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -1184,6 +1283,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -1201,6 +1301,7 @@ describe.skipIf(!dbReachable)(
       // "hold both seats and never follow either link" case.
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -1214,6 +1315,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -1237,11 +1339,21 @@ describe.skipIf(!dbReachable)(
     it('refuses re-entry while the verification link is still valid', async () => {
       const fixture = await createFixture('pending-valid');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       await verifyAddress(input.email);
 
-      const result = await createEntry(env, fixture.tournamentId, input);
+      const result = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(result.ok).toBe(false);
       expect(!result.ok && result.status).toBe(409);
@@ -1251,9 +1363,16 @@ describe.skipIf(!dbReachable)(
     it('createEntryUnauthenticated tells the owner the entry is still pending', async () => {
       const fixture = await createFixture('unauth-pending-valid');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      expect((await createEntry(env, fixture.tournamentId, input)).ok).toBe(
-        true,
-      );
+      expect(
+        (
+          await createEntry(
+            env,
+            createDbClient(env),
+            fixture.tournamentId,
+            input,
+          )
+        ).ok,
+      ).toBe(true);
       await verifyAddress(input.email);
       mailSendCount = 0;
 
@@ -1269,17 +1388,27 @@ describe.skipIf(!dbReachable)(
     it('reuses an entry whose verification link expired, with a new link', async () => {
       const fixture = await createFixture('pending-expired');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       if (!firstResult.ok) return;
       await verifyAddress(input.email);
       await expireVerificationLinks(firstResult.entry.id);
       mailSendCount = 0;
 
-      const result = await createEntry(env, fixture.tournamentId, {
-        ...input,
-        displayName: '再エントリー太郎',
-      });
+      const result = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        {
+          ...input,
+          displayName: '再エントリー太郎',
+        },
+      );
 
       expect(result.ok).toBe(true);
       expect(result.ok && result.entry.id).toBe(firstResult.entry.id);
@@ -1309,6 +1438,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -1319,6 +1449,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -1342,6 +1473,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const firstResult = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -1355,6 +1487,7 @@ describe.skipIf(!dbReachable)(
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -1373,7 +1506,12 @@ describe.skipIf(!dbReachable)(
     it('reuses a pending entry left with no link for a link lifetime', async () => {
       const fixture = await createFixture('pending-no-token-stale');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       if (!firstResult.ok) return;
       await verifyAddress(input.email);
@@ -1396,7 +1534,12 @@ describe.skipIf(!dbReachable)(
       `;
       mailSendCount = 0;
 
-      const result = await createEntry(env, fixture.tournamentId, input);
+      const result = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(result.ok).toBe(true);
       expect(result.ok && result.entry.id).toBe(stale.id);
@@ -1410,7 +1553,12 @@ describe.skipIf(!dbReachable)(
     it('leaves a confirmed entry alone when its link has expired', async () => {
       const fixture = await createFixture('confirmed-expired');
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       if (!firstResult.ok) return;
       await verifyAddress(input.email);
@@ -1420,7 +1568,12 @@ describe.skipIf(!dbReachable)(
       `;
       await expireVerificationLinks(firstResult.entry.id);
 
-      const result = await createEntry(env, fixture.tournamentId, input);
+      const result = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(!result.ok && result.error).toBe('already entered');
       const [row] = await sql`
@@ -1432,14 +1585,12 @@ describe.skipIf(!dbReachable)(
     /** The account registered under `email`, as the takeover tests read it. */
     async function readParticipant(email: string): Promise<{
       id: string;
-      region_id: string;
       password_hash: string;
       password_changed_at: Date;
       email_verified_at: Date | null;
     }> {
       const [row] = await sql`
-        select id, region_id, password_hash, password_changed_at,
-               email_verified_at
+        select id, password_hash, password_changed_at, email_verified_at
         from participants where email = ${email}
       `;
       return row;
@@ -1448,12 +1599,13 @@ describe.skipIf(!dbReachable)(
     // The attack in #189: an entry under someone else's address in a far
     // region, never confirmed, must not keep the owner out of their own
     // region or leave the account with the first submitter's password.
-    it('takes an unverified account over: password, region and earlier entries', async () => {
+    it('takes an unverified account over: password and earlier entries', async () => {
       const far = await createFixture('takeover-far');
       const near = await createFixture('takeover-near');
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const first = await createEntry(
         env,
+        createDbClient(env),
         far.tournamentId,
         validInput({
           email,
@@ -1465,9 +1617,15 @@ describe.skipIf(!dbReachable)(
       expect(first.ok).toBe(true);
       if (!first.ok) return;
       const before = await readParticipant(email);
+      // Stage one of #309: the column is still there, and nothing writes it.
+      const [{region_id: regionId}] = await sql`
+        select region_id from participants where id = ${before.id}
+      `;
+      expect(regionId).toBeNull();
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         near.tournamentId,
         validInput({email, regulationIds: [near.regulationId]}),
       );
@@ -1475,7 +1633,6 @@ describe.skipIf(!dbReachable)(
       expect(result.ok).toBe(true);
       const after = await readParticipant(email);
       expect(after.id).toBe(before.id);
-      expect(after.region_id).toBe(near.regionId);
       expect(after.email_verified_at).toBeNull();
       expect(
         (await verifyPassword('quiz-entry-pass1', after.password_hash)).valid,
@@ -1509,6 +1666,7 @@ describe.skipIf(!dbReachable)(
         (
           await createEntry(
             env,
+            createDbClient(env),
             saikyoi.tournamentId,
             validInput({
               email,
@@ -1524,12 +1682,14 @@ describe.skipIf(!dbReachable)(
       // an entry nobody confirmed.
       const same = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
       expect(same.ok).toBe(true);
       const other = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({
           email,
@@ -1558,6 +1718,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const first = await createEntry(
         env,
+        createDbClient(env),
         saikyoi.tournamentId,
         validInput({email, regulationIds: [saikyoi.regulationId]}),
       );
@@ -1566,6 +1727,7 @@ describe.skipIf(!dbReachable)(
 
       const second = await createEntry(
         env,
+        createDbClient(env),
         shinjinou.tournamentId,
         validInput({email, regulationIds: [shinjinou.regulationId]}),
       );
@@ -1590,6 +1752,7 @@ describe.skipIf(!dbReachable)(
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       const first = await createEntry(
         env,
+        createDbClient(env),
         far.tournamentId,
         validInput({email, regulationIds: [far.regulationId]}),
       );
@@ -1597,6 +1760,7 @@ describe.skipIf(!dbReachable)(
 
       const second = await createEntry(
         env,
+        createDbClient(env),
         near.tournamentId,
         validInput({email, regulationIds: [near.regulationId]}),
       );
@@ -1607,7 +1771,6 @@ describe.skipIf(!dbReachable)(
         error: 'already registered in another region',
       });
       const after = await readParticipant(email);
-      expect(after.region_id).toBe(far.regionId);
       const rows = await sql`
         select tournament_id from entries where participant_id = ${after.id}
       `;
@@ -1628,6 +1791,7 @@ describe.skipIf(!dbReachable)(
         (
           await createEntry(
             env,
+            createDbClient(env),
             far.tournamentId,
             validInput({email, regulationIds: [far.regulationId]}),
           )
@@ -1636,6 +1800,7 @@ describe.skipIf(!dbReachable)(
 
       const second = await createEntry(
         env,
+        createDbClient(env),
         near.tournamentId,
         validInput({email, regulationIds: [near.regulationId]}),
       );
@@ -1650,12 +1815,11 @@ describe.skipIf(!dbReachable)(
     });
 
     it('createEntryUnauthenticated takes an unverified account over without a notice', async () => {
-      const far = await createFixture('unauth-takeover-far');
       const near = await createFixture('unauth-takeover-near');
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${far.regionId}, ${email}, ${await hashPassword('someone-elses-password')})
+        insert into participants (email, password_hash)
+        values (${email}, ${await hashPassword('someone-elses-password')})
       `;
       mailSendCount = 0;
 
@@ -1667,50 +1831,60 @@ describe.skipIf(!dbReachable)(
       expect(outcome.kind).toBe('created');
       // The verification mail, and nothing else.
       expect(mailSendCount).toBe(1);
-      expect((await readParticipant(email)).region_id).toBe(near.regionId);
+      const {password_hash: passwordHash} = await readParticipant(email);
+      expect(
+        (await verifyPassword('quiz-entry-pass1', passwordHash)).valid,
+      ).toBe(true);
     });
 
     // #236: the region is held by taking part, not by having registered.
     describe('entering another region after cancelling', () => {
-      async function verifiedIn(regionId: string): Promise<string> {
+      async function verifiedParticipant(): Promise<string> {
         const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
         await sql`
           insert into participants (
-            region_id, email, password_hash, email_verified_at
+            email, password_hash, email_verified_at
           ) values (
-            ${regionId}, ${email},
+            ${email},
             ${await hashPassword('quiz-entry-pass1')}, now()
           )
         `;
         return email;
       }
 
-      it('moves the account once every entry in the old region is cancelled', async () => {
+      // The participant row carries no region to move (#309): what the
+      // decision reads is the entries themselves (0043).
+      it('enters the new region once every entry in the old region is cancelled', async () => {
         const oldRegion = await createFixture('move-old');
         const newRegion = await createFixture('move-new');
-        const email = await verifiedIn(oldRegion.regionId);
+        const email = await verifiedParticipant();
         await enterAsConfirmed(email, oldRegion.tournamentId, 'cancelled');
 
         const result = await createEntry(
           env,
+          createDbClient(env),
           newRegion.tournamentId,
           validInput({email, regulationIds: [newRegion.regulationId]}),
         );
 
         expect(result.ok).toBe(true);
-        const [participant] = await sql`
-          select region_id from participants where email = ${email}
+        const [entry] = await sql`
+          select e.status from entries e
+          join participants p on p.id = e.participant_id
+          where p.email = ${email}
+            and e.tournament_id = ${newRegion.tournamentId}
         `;
-        expect(participant.region_id).toBe(newRegion.regionId);
+        expect(entry.status).toBe('pending_verification');
       });
 
       it('lets the participant come back to the region they left', async () => {
         const oldRegion = await createFixture('back-old');
         const newRegion = await createFixture('back-new');
-        const email = await verifiedIn(oldRegion.regionId);
+        const email = await verifiedParticipant();
         await enterAsConfirmed(email, oldRegion.tournamentId, 'cancelled');
         const moved = await createEntry(
           env,
+          createDbClient(env),
           newRegion.tournamentId,
           validInput({email, regulationIds: [newRegion.regulationId]}),
         );
@@ -1721,16 +1895,13 @@ describe.skipIf(!dbReachable)(
 
         const result = await createEntry(
           env,
+          createDbClient(env),
           oldRegion.tournamentId,
           validInput({email, regulationIds: [oldRegion.regulationId]}),
         );
 
         expect(moved.ok).toBe(true);
         expect(result.ok).toBe(true);
-        const [participant] = await sql`
-          select region_id from participants where email = ${email}
-        `;
-        expect(participant.region_id).toBe(oldRegion.regionId);
       });
 
       describe('for a tournament whose entries have closed', () => {
@@ -1757,7 +1928,7 @@ describe.skipIf(!dbReachable)(
             entryClosesAt: closedAt,
           });
           const open = await createFixture(`${suffix}-open`);
-          const email = await verifiedIn(closed.regionId);
+          const email = await verifiedParticipant();
           await enterAsConfirmed(email, closed.tournamentId, 'cancelled');
           await sql`
             update entries
@@ -1768,6 +1939,7 @@ describe.skipIf(!dbReachable)(
           `;
           return createEntry(
             env,
+            createDbClient(env),
             open.tournamentId,
             validInput({email, regulationIds: [open.regulationId]}),
           );
@@ -1822,11 +1994,12 @@ describe.skipIf(!dbReachable)(
       it('still refuses while an entry in the old region is live', async () => {
         const oldRegion = await createFixture('live-old');
         const newRegion = await createFixture('live-new');
-        const email = await verifiedIn(oldRegion.regionId);
+        const email = await verifiedParticipant();
         await enterAsConfirmed(email, oldRegion.tournamentId, 'waitlisted');
 
         const result = await createEntry(
           env,
+          createDbClient(env),
           newRegion.tournamentId,
           validInput({email, regulationIds: [newRegion.regulationId]}),
         );
@@ -1839,7 +2012,7 @@ describe.skipIf(!dbReachable)(
       it('frees the old region once an entry link there expired', async () => {
         const oldRegion = await createFixture('lapse-old');
         const newRegion = await createFixture('lapse-new');
-        const email = await verifiedIn(oldRegion.regionId);
+        const email = await verifiedParticipant();
         await enterAsConfirmed(
           email,
           oldRegion.tournamentId,
@@ -1854,6 +2027,7 @@ describe.skipIf(!dbReachable)(
 
         const result = await createEntry(
           env,
+          createDbClient(env),
           newRegion.tournamentId,
           validInput({email, regulationIds: [newRegion.regulationId]}),
         );
@@ -1862,15 +2036,15 @@ describe.skipIf(!dbReachable)(
       });
     });
 
-    it('holds a verified account to its password and region, unchanged', async () => {
+    it('holds a verified account to its password and its entries, unchanged', async () => {
       const far = await createFixture('verified-far');
       const near = await createFixture('verified-near');
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
         insert into participants (
-          region_id, email, password_hash, email_verified_at
+          email, password_hash, email_verified_at
         ) values (
-          ${far.regionId}, ${email},
+          ${email},
           ${await hashPassword('the-real-password')}, now()
         )
       `;
@@ -1879,6 +2053,7 @@ describe.skipIf(!dbReachable)(
 
       const otherRegion = await createEntry(
         env,
+        createDbClient(env),
         near.tournamentId,
         validInput({
           email,
@@ -1889,6 +2064,7 @@ describe.skipIf(!dbReachable)(
       );
       const wrongPassword = await createEntry(
         env,
+        createDbClient(env),
         near.tournamentId,
         validInput({email, regulationIds: [near.regulationId]}),
       );
@@ -1904,13 +2080,14 @@ describe.skipIf(!dbReachable)(
       const fixture = await createFixture('takeover-common-password');
       const email = `entry-${crypto.randomUUID()}@${testEmailDomain}`;
       await sql`
-        insert into participants (region_id, email, password_hash)
-        values (${fixture.regionId}, ${email}, ${await hashPassword('someone-elses-password')})
+        insert into participants (email, password_hash)
+        values (${email}, ${await hashPassword('someone-elses-password')})
       `;
       const before = await readParticipant(email);
 
       const result = await createEntry(
         env,
+        createDbClient(env),
         fixture.tournamentId,
         validInput({
           email,
@@ -1956,7 +2133,12 @@ describe.skipIf(!dbReachable)(
 
       let result: Awaited<ReturnType<typeof createEntry>>;
       try {
-        result = await createEntry(env, fixture.tournamentId, input);
+        result = await createEntry(
+          env,
+          createDbClient(env),
+          fixture.tournamentId,
+          input,
+        );
       } finally {
         globalThis.fetch = previousFetch;
       }
@@ -1979,7 +2161,12 @@ describe.skipIf(!dbReachable)(
         allowsDualEntry: false,
       });
       const input = validInput({regulationIds: [fixture.regulationId]});
-      const firstResult = await createEntry(env, fixture.tournamentId, input);
+      const firstResult = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
       expect(firstResult.ok).toBe(true);
       if (!firstResult.ok) return;
       await verifyAddress(input.email);
@@ -1988,7 +2175,12 @@ describe.skipIf(!dbReachable)(
         where id = ${firstResult.entry.id}
       `;
 
-      const result = await createEntry(env, fixture.tournamentId, input);
+      const result = await createEntry(
+        env,
+        createDbClient(env),
+        fixture.tournamentId,
+        input,
+      );
 
       expect(result.ok).toBe(true);
       expect(result.ok && result.entry.id).toBe(firstResult.entry.id);

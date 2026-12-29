@@ -436,6 +436,7 @@ describe('MypageEntryDetailSchema', () => {
       regionSlug: 'tokyo',
       entryOpensAt: '2026-01-01T00:00:00+00:00',
       entryClosesAt: '2026-02-01T00:00:00+00:00',
+      entriesPaused: false,
     },
     formFieldDefs: [],
   };

@@ -1,7 +1,8 @@
-import {afterEach, beforeEach, describe, expect, it} from 'bun:test';
+import {afterEach, beforeEach, describe, expect, it, spyOn} from 'bun:test';
 import {sign} from 'hono/jwt';
 import type {Bindings} from '../types/env';
 import {app} from '../index';
+import * as dbModule from '../lib/db';
 import {entryNoticeSubject} from '../lib/entry-notice';
 import {verificationMailSubject} from '../lib/entry-verification';
 import {hashPassword, verifyPassword} from '../lib/password';
@@ -190,8 +191,6 @@ describe('POST /tournaments/:tournamentId/entries (request validation)', () => {
 
 const TOURNAMENT_ID = '22222222-2222-2222-2222-222222222222';
 const TOURNAMENT_NAME = 'テスト大会';
-const REGION_ID = '33333333-3333-3333-3333-333333333333';
-const OTHER_REGION_ID = '44444444-4444-4444-4444-444444444444';
 const PARTICIPANT_ID = '55555555-5555-5555-5555-555555555555';
 const NEW_PARTICIPANT_ID = '66666666-6666-6666-6666-666666666666';
 const ENTRY_ID = '77777777-7777-7777-7777-777777777777';
@@ -226,7 +225,6 @@ function tournamentRow(
   return {
     id: TOURNAMENT_ID,
     name: TOURNAMENT_NAME,
-    region_id: REGION_ID,
     capacity: overrides.capacity ?? null,
     entry_opens_at: new Date(Date.now() - DAY_MS).toISOString(),
     entry_closes_at:
@@ -260,10 +258,6 @@ interface MockSupabase {
   mails: SentMail[];
   /** The arguments each `take_over_unverified_participant()` call got. */
   takeOvers: Array<Record<string, unknown>>;
-  /** The arguments each `claim_participant_region_for_tournament()` call got. */
-  regionClaims: Array<Record<string, unknown>>;
-  /** The arguments each `participant_holds_conflicting_region()` call got. */
-  conflictChecks: Array<Record<string, unknown>>;
   /** The arguments each `reenter_cancelled_entry()` call got. */
   reentries: Array<Record<string, unknown>>;
 }
@@ -295,13 +289,13 @@ function mockSupabase(options: {
    */
   verifiedMeanwhile?: Record<string, unknown>;
   /**
-   * Makes `claim_participant_region_for_tournament()` refuse and
-   * `participant_holds_conflicting_region()` answer true: the participant
-   * has an entry in another region on the same question set that isn't
-   * cancelled.
+   * The SQLSTATE the entry write is refused with, if it is. Nothing is asked
+   * of the database ahead of the write (#308) -- the mock throws on a call
+   * it doesn't know, `claim_participant_region_for_tournament()` and
+   * `participant_holds_conflicting_region()` included -- so
+   * `PARTICIPANT_REGION_SQLSTATE` here is how a participant holding a seat
+   * in another region on the same question set looks.
    */
-  activeElsewhere?: boolean;
-  /** The SQLSTATE the entry write is refused with, if it is. */
   entryWriteErrorCode?: string;
   /** The SQLSTATE storing the entry's regulations is refused with, if it is. */
   regulationsWriteErrorCode?: string;
@@ -314,8 +308,6 @@ function mockSupabase(options: {
     calls: [],
     mails: [],
     takeOvers: [],
-    regionClaims: [],
-    conflictChecks: [],
     reentries: [],
   };
   const tournament = options.tournament ?? tournamentRow();
@@ -378,7 +370,6 @@ function mockSupabase(options: {
           participant = {
             ...participant,
             password_hash: args.p_password_hash,
-            region_id: args.p_region_id,
           };
         }
         if (!tookOver && options.verifiedMeanwhile) {
@@ -392,16 +383,6 @@ function mockSupabase(options: {
       // Nothing of this participant's has a lapsed verification link.
       case 'POST rpc/lapse_expired_pending_entries':
         return Response.json([]);
-      case 'POST rpc/claim_participant_region_for_tournament': {
-        const args = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        recorded.regionClaims.push(args);
-        return Response.json(!options.activeElsewhere);
-      }
-      case 'POST rpc/participant_holds_conflicting_region': {
-        const args = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        recorded.conflictChecks.push(args);
-        return Response.json(Boolean(options.activeElsewhere));
-      }
       case 'GET entries':
         return rows(options.cancelledEntry ? [options.cancelledEntry] : []);
       case 'POST rpc/reenter_cancelled_entry':
@@ -444,12 +425,11 @@ function mockSupabase(options: {
  * address has been verified.
  */
 async function registeredParticipant(
-  overrides: {password?: string; regionId?: string; verified?: boolean} = {},
+  overrides: {password?: string; verified?: boolean} = {},
 ): Promise<Record<string, unknown>> {
   return {
     id: PARTICIPANT_ID,
     email: validBody.email,
-    region_id: overrides.regionId ?? REGION_ID,
     password_hash: await hashPassword(overrides.password ?? 'quiz-entry-pass1'),
     password_changed_at: PASSWORD_CHANGED_AT,
     email_verified_at:
@@ -530,6 +510,22 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     );
 
     expect(keys).toEqual(['entry:email:shared@example.com']);
+  });
+
+  // #310: the up-front check and the background entry (and its mail) used to
+  // make a client each.
+  it('makes one database client for the check and the entry behind it', async () => {
+    mockSupabase({participant: null});
+    const createDbClient = spyOn(dbModule, 'createDbClient');
+    try {
+      const res = await postWithContext(TOURNAMENT_PATH, validBody);
+      await settleBackgroundWork();
+
+      expect(res.status).toBe(202);
+      expect(createDbClient).toHaveBeenCalledTimes(1);
+    } finally {
+      createDbClient.mockRestore();
+    }
   });
 
   it('mails at once for an address whose reset requests used up their budget', async () => {
@@ -716,8 +712,8 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
 
   it('mails the owner instead of answering when the address is in another region', async () => {
     const recorded = mockSupabase({
-      participant: await registeredParticipant({regionId: OTHER_REGION_ID}),
-      activeElsewhere: true,
+      participant: await registeredParticipant(),
+      entryWriteErrorCode: PARTICIPANT_REGION_SQLSTATE,
     });
 
     const res = await observable(
@@ -729,34 +725,31 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     expect(recorded.mails).toHaveLength(1);
     expect(recorded.mails[0].subject).toBe(entryNoticeSubject(TOURNAMENT_NAME));
     expect(recorded.mails[0].html).toContain('別の地域');
+    // The refused write left nothing behind, so there is nothing to undo.
     expect(recorded.calls).not.toContainEqual({
       table: 'entries',
-      method: 'POST',
+      method: 'DELETE',
     });
   });
 
   // #236: nothing but a cancelled entry is left in the old region.
   it('enters a verified participant with nothing left in their old region', async () => {
     const recorded = mockSupabase({
-      participant: await registeredParticipant({regionId: OTHER_REGION_ID}),
+      participant: await registeredParticipant(),
     });
 
     await postWithContext(TOURNAMENT_PATH, validBody);
     await settleBackgroundWork();
 
-    expect(recorded.regionClaims).toEqual([
-      {p_participant_id: PARTICIPANT_ID, p_tournament_id: TOURNAMENT_ID},
-    ]);
     expect(recorded.calls).toContainEqual({table: 'entries', method: 'POST'});
     expect(recorded.mails[0].subject).toBe(
       verificationMailSubject(TOURNAMENT_NAME),
     );
   });
 
-  it('never moves a verified account for a wrong password', async () => {
+  it('never writes an entry to a verified account for a wrong password', async () => {
     const recorded = mockSupabase({
       participant: await registeredParticipant({
-        regionId: OTHER_REGION_ID,
         password: 'the-real-password',
       }),
     });
@@ -764,7 +757,10 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     await postWithContext(TOURNAMENT_PATH, validBody);
     await settleBackgroundWork();
 
-    expect(recorded.regionClaims).toHaveLength(0);
+    expect(recorded.calls).not.toContainEqual({
+      table: 'entries',
+      method: 'POST',
+    });
     expect(recorded.mails[0].html).toContain('パスワード');
   });
 
@@ -908,7 +904,6 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     const recorded = mockSupabase({
       participant: await registeredParticipant({
         password: 'someone-elses-password',
-        regionId: OTHER_REGION_ID,
         verified: false,
       }),
     });
@@ -921,11 +916,10 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     // Nothing in the answer says the address was in any particular state.
     expect(res).toEqual({status: 202, body: JSON.stringify({ok: true})});
     expect(recorded.takeOvers).toHaveLength(1);
-    // The takeover settled the region, so nothing claims it again.
-    expect(recorded.regionClaims).toHaveLength(0);
     const [takeOver] = recorded.takeOvers;
     expect(takeOver.p_participant_id).toBe(PARTICIPANT_ID);
-    expect(takeOver.p_region_id).toBe(REGION_ID);
+    // The account has no region to replace (#309).
+    expect(takeOver).not.toHaveProperty('p_region_id');
     expect(
       await verifyPassword(
         validBody.password,
@@ -1091,9 +1085,6 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     await settleBackgroundWork();
 
     expect(recorded.takeOvers).toHaveLength(0);
-    // Asked even in its own region: question sets are per tournament, so
-    // the account's own region can conflict too.
-    expect(recorded.conflictChecks).toHaveLength(1);
     expect(recorded.calls).toContainEqual({table: 'entries', method: 'POST'});
     expect(recorded.mails[0].subject).toBe(
       verificationMailSubject(TOURNAMENT_NAME),
@@ -1106,7 +1097,6 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
   it('enters an unverified account under its own password in a region it may also enter', async () => {
     const recorded = mockSupabase({
       participant: await registeredParticipant({
-        regionId: OTHER_REGION_ID,
         verified: false,
       }),
     });
@@ -1114,13 +1104,11 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     await postWithContext(TOURNAMENT_PATH, validBody);
     await settleBackgroundWork();
 
-    expect(recorded.conflictChecks).toEqual([
-      {p_participant_id: PARTICIPANT_ID, p_tournament_id: TOURNAMENT_ID},
-    ]);
-    // Lapsed first, so a pending entry whose link expired doesn't count.
+    // Lapsed before the write, so a pending entry whose link expired doesn't
+    // count for the trigger.
     const tables = recorded.calls.map(call => call.table);
     expect(tables.indexOf('rpc/lapse_expired_pending_entries')).toBeLessThan(
-      tables.indexOf('rpc/participant_holds_conflicting_region'),
+      tables.indexOf('entries'),
     );
     expect(recorded.takeOvers).toHaveLength(0);
     expect(recorded.calls).toContainEqual({table: 'entries', method: 'POST'});
@@ -1135,10 +1123,9 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
   it('refuses an unverified account under its own password in a region on the same question set', async () => {
     const recorded = mockSupabase({
       participant: await registeredParticipant({
-        regionId: OTHER_REGION_ID,
         verified: false,
       }),
-      activeElsewhere: true,
+      entryWriteErrorCode: PARTICIPANT_REGION_SQLSTATE,
     });
 
     const res = await observable(
@@ -1147,11 +1134,11 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     await settleBackgroundWork();
 
     expect(res).toEqual({status: 202, body: JSON.stringify({ok: true})});
-    expect(recorded.conflictChecks).toHaveLength(1);
     expect(recorded.takeOvers).toHaveLength(0);
+    // The refused write left nothing behind, so there is nothing to undo.
     expect(recorded.calls).not.toContainEqual({
       table: 'entries',
-      method: 'POST',
+      method: 'DELETE',
     });
     expect(recorded.mails).toHaveLength(1);
     expect(recorded.mails[0].subject).toBe(entryNoticeSubject(TOURNAMENT_NAME));
@@ -1206,7 +1193,6 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
     const recorded = mockSupabase({
       participant: await registeredParticipant({
         password: 'someone-elses-password',
-        regionId: OTHER_REGION_ID,
         verified: false,
       }),
       takeOver: false,
@@ -1226,8 +1212,8 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
 
   it('never takes over a verified account', async () => {
     const recorded = mockSupabase({
-      participant: await registeredParticipant({regionId: OTHER_REGION_ID}),
-      activeElsewhere: true,
+      participant: await registeredParticipant(),
+      entryWriteErrorCode: PARTICIPANT_REGION_SQLSTATE,
     });
 
     await postWithContext(TOURNAMENT_PATH, validBody);
@@ -1247,11 +1233,17 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
       priority_ends_at: priorityEndedAt,
       closes_with_priority: true,
     });
-    const generalPhase = (endsAt: string) => ({
+    const general = {
       id: '99999999-9999-4999-8999-999999999999',
+      priority_starts_at: null,
+      priority_ends_at: null,
+      closes_with_priority: false,
+    };
+    // A window that opens as the phase ends, on a regulation that stays.
+    const laterWindow = (endsAt: string) => ({
+      ...general,
       priority_starts_at: priorityEndedAt,
       priority_ends_at: endsAt,
-      closes_with_priority: false,
     });
     const selectedWithoutWindow = {
       id: validBody.regulationIds[0],
@@ -1268,7 +1260,27 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
           regulations: [
             selectedWithoutWindow,
             {...earlierPhase(otherPhaseId), closes_with_priority: false},
-            generalPhase(new Date(Date.now() + DAY_MS).toISOString()),
+            laterWindow(new Date(Date.now() + DAY_MS).toISOString()),
+          ],
+        }),
+        participant: null,
+      });
+
+      const res = await postWithContext(TOURNAMENT_PATH, validBody);
+      await settleBackgroundWork();
+
+      expect(res.status).toBe(403);
+    });
+
+    // #262: before, a window that followed a marked phase restricted nobody.
+    it('enforces a later window after a phase marked to close too', async () => {
+      mockSupabase({
+        tournament: tournamentRow({
+          entryClosesAt: closesAt,
+          regulations: [
+            selectedWithoutWindow,
+            earlierPhase(otherPhaseId),
+            laterWindow(closesAt),
           ],
         }),
         participant: null,
@@ -1287,7 +1299,7 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
           regulations: [
             selectedWithoutWindow,
             earlierPhase(otherPhaseId),
-            generalPhase(closesAt),
+            general,
           ],
         }),
         participant: null,
@@ -1303,10 +1315,7 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
       const recorded = mockSupabase({
         tournament: tournamentRow({
           entryClosesAt: closesAt,
-          regulations: [
-            earlierPhase(validBody.regulationIds[0]),
-            generalPhase(closesAt),
-          ],
+          regulations: [earlierPhase(validBody.regulationIds[0]), general],
         }),
         participant: null,
       });
@@ -1331,10 +1340,7 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
       mockSupabase({
         tournament: tournamentRow({
           entryClosesAt: closesAt,
-          regulations: [
-            earlierPhase(validBody.regulationIds[0]),
-            generalPhase(closesAt),
-          ],
+          regulations: [earlierPhase(validBody.regulationIds[0]), general],
         }),
         participant: null,
       });
@@ -1357,10 +1363,7 @@ describe('POST /tournaments/:tournamentId/entries (mocked Supabase)', () => {
       mockSupabase({
         tournament: tournamentRow({
           entryClosesAt: closesAt,
-          regulations: [
-            earlierPhase(validBody.regulationIds[0]),
-            generalPhase(closesAt),
-          ],
+          regulations: [earlierPhase(validBody.regulationIds[0]), general],
         }),
         participant: null,
       });
@@ -1512,8 +1515,8 @@ describe('POST /tournaments/:tournamentId/entries/session (mocked Supabase)', ()
   // nothing they don't know.
   it('still reports errors directly for a logged-in participant', async () => {
     const recorded = mockSupabase({
-      participant: await registeredParticipant({regionId: OTHER_REGION_ID}),
-      activeElsewhere: true,
+      participant: await registeredParticipant(),
+      entryWriteErrorCode: PARTICIPANT_REGION_SQLSTATE,
     });
 
     const res = await postWithContext(
@@ -1531,7 +1534,7 @@ describe('POST /tournaments/:tournamentId/entries/session (mocked Supabase)', ()
 
   it('enters a participant with nothing left in their old region (#236)', async () => {
     const recorded = mockSupabase({
-      participant: await registeredParticipant({regionId: OTHER_REGION_ID}),
+      participant: await registeredParticipant(),
     });
 
     const res = await postWithContext(
@@ -1541,9 +1544,6 @@ describe('POST /tournaments/:tournamentId/entries/session (mocked Supabase)', ()
     );
 
     expect(res.status).toBe(201);
-    expect(recorded.regionClaims).toEqual([
-      {p_participant_id: PARTICIPANT_ID, p_tournament_id: TOURNAMENT_ID},
-    ]);
     expect(recorded.calls).toContainEqual({table: 'entries', method: 'POST'});
   });
 

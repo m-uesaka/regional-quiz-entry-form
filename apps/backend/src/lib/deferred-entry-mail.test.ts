@@ -7,6 +7,7 @@ import {
   it,
   spyOn,
 } from 'bun:test';
+import {createDbClient} from './db';
 import {SQL} from 'bun';
 import {
   allowingRateLimiter,
@@ -181,7 +182,7 @@ describe.skipIf(!(await isDbReachable()))(
         fixture,
         emailDomain,
       );
-      await holdForDeferredVerification(envWith(), entryId);
+      await holdForDeferredVerification(createDbClient(envWith()), entryId);
       const [{email}] = await sql`
         select email from participants where id = ${participantId}
       `;
@@ -239,6 +240,38 @@ describe.skipIf(!(await isDbReachable()))(
       expect(mails[0].html).toContain('/verify?token=');
       expect(mails[0].html).toContain('別の大会');
       expect(await liveTokens(entryId)).toBe(1);
+    });
+
+    it('waits and retries when the entry cannot be read', async () => {
+      const {entryId, email} = await deferredEntry();
+      const message = new FakeMessage({
+        kind: 'deferred-verification',
+        entryId,
+        to: email,
+      });
+      const working = globalThis.fetch;
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        return url.includes('/rest/v1/entries')
+          ? Promise.resolve(
+              Response.json({message: 'db is down'}, {status: 500}),
+            )
+          : working(input, init);
+      }) as typeof fetch;
+      const originalConsoleError = console.error;
+      console.error = () => {};
+      try {
+        await handleBulkMailQueue(batchOf([message]), envWith());
+      } finally {
+        console.error = originalConsoleError;
+      }
+
+      // A failure of this attempt, not of the mail: it is tried again later.
+      expect(message.retriedWith).toEqual({
+        delaySeconds: ENTRY_MAIL_DEFER_SECONDS,
+      });
+      expect(message.acked).toBe(false);
+      expect(mails).toEqual([]);
     });
 
     // What coalesces a flood: every new submission under an unverified

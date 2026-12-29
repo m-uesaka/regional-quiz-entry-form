@@ -5,6 +5,7 @@ import {
   type StaffMailResult,
 } from '@regional-quiz/shared';
 import type {Bindings, StaffEnv} from '../types/env';
+import type {DbClient} from '../lib/db';
 import {requireStaffForTournament} from '../middleware/staff-auth';
 import type {BulkMailMessage} from '../lib/bulk-mail-queue';
 import {fetchTournamentRecipients} from '../lib/entry-recipients';
@@ -17,13 +18,9 @@ import {
   fetchMailJob,
   recordMailJobProgress,
 } from '../lib/mail-jobs';
-import {internalError, respondFailure} from '../lib/errors';
+import {internalError} from '../lib/errors';
 import {hasVisibleText, sanitizeMailHtml} from '../lib/mail-html';
-import {
-  fetchTournamentById,
-  tournamentDisplayName,
-  tournamentLookupFailure,
-} from '../lib/tournaments';
+import {tournamentDisplayName} from '../lib/tournaments';
 import {TournamentIdParamSchema} from './params';
 import {validate} from '../middleware/validate';
 
@@ -49,6 +46,7 @@ export const ENQUEUE_BATCH_SIZE = 100;
  * afresh per batch -- so the list that used to be refused with a 413 over
  * 80 addresses is simply enqueued (Task 10-4).
  * @param env The Worker bindings.
+ * @param db The database client.
  * @param jobId The `mail_jobs` row the messages count against.
  * @param messages The messages to enqueue.
  * @returns The error that stopped the enqueueing, if any. By then the job's
@@ -56,6 +54,7 @@ export const ENQUEUE_BATCH_SIZE = 100;
  */
 async function enqueueMailJob(
   env: Bindings,
+  db: DbClient,
   jobId: string,
   messages: readonly BulkMailMessage[],
 ): Promise<{ok: true} | {ok: false; error: unknown}> {
@@ -70,15 +69,15 @@ async function enqueueMailJob(
       // this the job would sit at `sent + failed < total` forever and read
       // as one that is still running.
       const unqueued = messages.length - start;
-      const recorded = await recordMailJobProgress(env, jobId, {
-        sent: 0,
-        failed: unqueued,
-      });
-      if (!recorded.ok) {
+      // Only logged if it fails too: the enqueueing error is what the caller
+      // has to be told, and a throw here would hide it.
+      try {
+        await recordMailJobProgress(db, jobId, {sent: 0, failed: unqueued});
+      } catch (recordError) {
         console.error('failed to record unqueued bulk mail recipients', {
           jobId,
           unqueued,
-          error: recorded.error,
+          error: recordError,
         });
       }
       return {ok: false, error};
@@ -108,34 +107,27 @@ export const staffMailRoute = new Hono<StaffEnv>()
         return c.json({error: 'mail body is empty after sanitizing'}, 400);
       }
 
-      const result = await fetchTournamentRecipients(
-        c.env,
+      const recipients = await fetchTournamentRecipients(
+        c.get('db'),
         tournamentId,
         statusFilter,
       );
-      if (!result.ok) {
-        return respondFailure(c, result, 'failed to read the mail recipients');
-      }
-      const {recipients} = result;
 
       // Written before anything is enqueued: this row is where the content
       // lives (the messages carry only an address, see `BulkMailMessage`),
       // so a consumer that picks a message up the moment it lands has to
       // find it already there. It doubles as the record of the send that
       // the staff screen reads back.
-      const job = await createMailJob(c.env, {
+      const jobId = await createMailJob(c.get('db'), {
         tournamentId,
         subject,
         bodyHtml,
         total: recipients.length,
       });
-      if (!job.ok) {
-        return respondFailure(c, job, 'failed to record the mail job');
-      }
-      const jobId = job.value;
 
       const enqueued = await enqueueMailJob(
         c.env,
+        c.get('db'),
         jobId,
         recipients.map(to => ({jobId, to})),
       );
@@ -171,30 +163,16 @@ export const staffMailRoute = new Hono<StaffEnv>()
     async c => {
       const {tournamentId} = c.req.valid('param');
 
-      let tournament;
-      try {
-        tournament = await fetchTournamentById(c.env, tournamentId);
-      } catch (e) {
-        return c.json(tournamentLookupFailure(e), 500);
-      }
-      if (!tournament) {
-        return c.json({error: 'tournament not found'}, 404);
-      }
+      // Read by `requireStaffForTournament()`, which has already answered
+      // 404 for a tournament that does not exist.
+      const tournament = c.get('tournament');
 
-      const entries = await fetchResendableEntryIds(c.env, tournamentId);
-      if (!entries.ok) {
-        return respondFailure(
-          c,
-          entries,
-          'failed to read the unconfirmed entries',
-        );
-      }
-      const entryIds = entries.value;
+      const entryIds = await fetchResendableEntryIds(c.get('db'), tournamentId);
 
       // No body: each mail carries its own link, built by the consumer
       // when it issues the token. The subject is the one every mail of the
       // job goes out under, which is what the staff screen shows.
-      const job = await createMailJob(c.env, {
+      const jobId = await createMailJob(c.get('db'), {
         tournamentId,
         subject: verificationMailSubject(
           tournamentDisplayName(
@@ -206,13 +184,10 @@ export const staffMailRoute = new Hono<StaffEnv>()
         bodyHtml: '',
         total: entryIds.length,
       });
-      if (!job.ok) {
-        return respondFailure(c, job, 'failed to record the mail job');
-      }
-      const jobId = job.value;
 
       const enqueued = await enqueueMailJob(
         c.env,
+        c.get('db'),
         jobId,
         entryIds.map(entryId => ({jobId, entryId})),
       );
@@ -247,14 +222,11 @@ export const staffMailRoute = new Hono<StaffEnv>()
       // Scoped by tournament as well as by id, so a job of a tournament
       // this staff member may not see is a 404 rather than a readable row:
       // the middleware above only vouches for the tournament in the path.
-      const result = await fetchMailJob(c.env, tournamentId, jobId);
-      if (!result.ok) {
-        return respondFailure(c, result, 'failed to read the mail job');
-      }
-      if (result.value === null) {
+      const job = await fetchMailJob(c.get('db'), tournamentId, jobId);
+      if (job === null) {
         return c.json({error: 'mail job not found'}, 404);
       }
 
-      return c.json(result.value);
+      return c.json(job);
     },
   );

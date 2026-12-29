@@ -502,17 +502,35 @@ export function mypageEntryStatus(page: Page, status: EntryStatus): Locator {
 }
 
 /**
- * Cancels the one entry mypage is showing, accepting the confirmation
- * dialog it puts up first.
- *
- * Playwright dismisses dialogs unless a handler says otherwise, and the
- * page's `use:enhance` callback reads a dismissal as "don't cancel after
- * all" — so without the handler this would silently do nothing.
+ * Cancels the one entry mypage is showing, through its cancel page: follows
+ * the link, types the name the entry was made under (the page's
+ * confirmation), and presses the button. Waits for mypage to say the entry
+ * was cancelled.
  * @param page The page to drive, already on mypage.
+ * @param participant The participant whose entry it is; their `name` is
+ *     what the cancel page asks to have typed.
  */
-export async function cancelEntryThroughMypage(page: Page): Promise<void> {
-  page.once('dialog', dialog => dialog.accept());
+export async function cancelEntryThroughMypage(
+  page: Page,
+  participant: Pick<EntryFormParticipant, 'name'>,
+): Promise<void> {
+  await page
+    .getByRole('link', {name: 'エントリーのキャンセル手続きへ'})
+    .click();
+  await expect(
+    page.getByRole('heading', {name: 'エントリーのキャンセル'}),
+  ).toBeVisible();
+  await fillField(
+    page.getByLabel(
+      `確認のため、エントリー時の氏名「${participant.name}」を入力してください`,
+    ),
+    participant.name,
+  );
   await page.getByRole('button', {name: 'エントリーをキャンセルする'}).click();
+  await expect(page).toHaveURL(new RegExp(`^[^?]*${MYPAGE_PATH}\\?cancelled=`));
+  await expect(page.getByRole('status')).toContainText(
+    'のエントリーをキャンセルしました。',
+  );
 }
 
 /**

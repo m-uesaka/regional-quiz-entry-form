@@ -12,9 +12,8 @@ import {
 } from '@regional-quiz/shared';
 import {StaffPasswordResetConfirmInputSchema} from '@regional-quiz/shared/password-policy';
 import type {Env} from '../types/env';
-import {createDbClient} from '../lib/db';
 import {verifyAccountPassword} from '../lib/password-rehash';
-import {respondFailure} from '../lib/errors';
+import {respondFailure, unwrap} from '../lib/errors';
 import {findStaffAccountByScope} from '../lib/staff-account-lookup';
 import {
   confirmStaffPasswordReset,
@@ -76,19 +75,18 @@ export const staffAuthRoute = new Hono<Env>()
       //
       // `regions` is null for `general` staff, who have no `region_id`. Only
       // its slug is read: the staff screens are keyed by it.
-      const {data: staff, error} = await findStaffAccountByScope(
-        createDbClient(c.env),
-        email,
-        scope,
-        `
-          id, password_hash, role, region_id, tournament_type,
-          sessions_valid_from, regions(slug)
-        `,
+      const staff = unwrap(
+        await findStaffAccountByScope(
+          c.get('db'),
+          email,
+          scope,
+          `
+            id, password_hash, role, region_id, tournament_type,
+            sessions_valid_from, regions(slug)
+          `,
+        ),
+        'failed to read the staff account to log in',
       );
-
-      if (error) {
-        return c.json({error: 'internal server error'}, 500);
-      }
 
       // An account created by `POST /api/staff/accounts` whose owner hasn't
       // followed their invite link yet carries an unusable placeholder hash,
@@ -97,7 +95,7 @@ export const staffAuthRoute = new Hono<Env>()
       // `verifyAccountPassword()`, which also moves an older hash to the
       // current parameters after the response.
       const valid = await verifyAccountPassword(
-        c.env,
+        c.get('db'),
         'staff_accounts',
         staff,
         password,
@@ -166,7 +164,9 @@ export const staffAuthRoute = new Hono<Env>()
       // names an account can't be read off the response time any more than
       // off its body (see `requestStaffPasswordReset()`).
       const {email, scope} = c.req.valid('json');
-      c.executionCtx.waitUntil(requestStaffPasswordReset(c.env, email, scope));
+      c.executionCtx.waitUntil(
+        requestStaffPasswordReset(c.env, c.get('db'), email, scope),
+      );
       return c.json({ok: true});
     },
   )
@@ -179,15 +179,11 @@ export const staffAuthRoute = new Hono<Env>()
     validate('json', StaffPasswordResetConfirmInputSchema),
     async c => {
       const result = await confirmStaffPasswordReset(
-        c.env,
+        c.get('db'),
         c.req.valid('json'),
       );
       if (!result.ok) {
-        return respondFailure(
-          c,
-          result,
-          'failed to confirm the staff password reset',
-        );
+        return respondFailure(c, result);
       }
       return c.json({ok: true});
     },
