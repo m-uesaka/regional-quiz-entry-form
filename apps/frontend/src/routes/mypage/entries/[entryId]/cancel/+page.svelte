@@ -88,6 +88,20 @@
               <li>
                 現在、この大会のエントリー受付は一時停止中です。キャンセルすると、受付が再開されるまで再エントリーできません。
               </li>
+            {:else if availability === 'upcoming'}
+              <!-- Staff can move the opening later after entries exist, so a
+                   live entry can sit before its own period: re-entry is still
+                   possible, just not yet. -->
+              <li>
+                この大会のエントリー受付は{formatJstDateTime(
+                  entry.tournament.entryOpensAt,
+                )}に始まります。キャンセルすると、もう一度参加するには受付開始後にエントリーフォームから改めて申し込む必要があります。
+              </li>
+              {#if entry.tournament.entriesPaused}
+                <li>
+                  受付は一時停止の設定になっているため、受付開始の日時を過ぎても、再開されるまでは再エントリーできません。
+                </li>
+              {/if}
             {:else}
               <li>
                 エントリー期間は終了しているため、キャンセルすると再びエントリーすることはできません。

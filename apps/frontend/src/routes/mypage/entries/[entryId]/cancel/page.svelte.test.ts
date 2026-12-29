@@ -77,6 +77,41 @@ describe('cancel +page.svelte', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('names when entries open, not a closed period, before the period starts', () => {
+    renderPage({
+      ...ENTRY,
+      tournament: {
+        ...ENTRY.tournament,
+        entryOpensAt: '2099-01-01T00:00:00.000Z',
+        entryClosesAt: '2099-02-01T00:00:00.000Z',
+      },
+    });
+
+    expect(
+      screen.getByText(/この大会のエントリー受付は2099.*に始まります/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/再びエントリーすることはできません/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/一時停止/)).not.toBeInTheDocument();
+  });
+
+  it('warns that a pause outlasts the opening before the period starts', () => {
+    renderPage({
+      ...ENTRY,
+      tournament: {
+        ...ENTRY.tournament,
+        entriesPaused: true,
+        entryOpensAt: '2099-01-01T00:00:00.000Z',
+        entryClosesAt: '2099-02-01T00:00:00.000Z',
+      },
+    });
+
+    expect(
+      screen.getByText(/再開されるまでは再エントリーできません/),
+    ).toBeInTheDocument();
+  });
+
   it('says re-entering waits for a paused tournament to take entries again', () => {
     renderPage({
       ...ENTRY,
